@@ -1,0 +1,15 @@
+{
+  "name": "orchestra",
+  "owner": { "name": "Vladimir Novick" },
+  "metadata": {
+    "description": "Marketplace for orchestra — explicit model-routing orchestration for coding agents, packaged as a native Cursor plugin.",
+    "version": "0.0.1"
+  },
+  "plugins": [
+    {
+      "name": "orchestra-cursor",
+      "source": "./plugins/orchestra/adapters/cursor",
+      "description": "Fable-style model-routing orchestration for Cursor: tiered agents, doctrine skills, fail-closed verification. No deterministic Workflow engine on this ceiling — orchestration is model-driven."
+    }
+  ]
+}

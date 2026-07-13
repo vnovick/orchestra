@@ -1,0 +1,7 @@
+# orchestra analyst profile for Codex CLI
+# Since Codex CLI v0.134.0, profiles are standalone files with top-level keys — no
+# [profiles.name] inline table. Install at $CODEX_HOME/analyst.config.toml (usually
+# ~/.codex/analyst.config.toml) and select with: codex --profile analyst
+
+model = "gpt-5.4"
+model_reasoning_effort = "medium"

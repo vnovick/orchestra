@@ -1,0 +1,10 @@
+{
+  "name": "orchestra-cursor",
+  "version": "0.0.1",
+  "description": "Explicit model-routing orchestration for Cursor: six tiered agents (scout/analyst/coder/planner/judge/synthesist), the conduct/routing-doctrine/verify-before-done/analyze doctrine ported as native Cursor skills, and a conduct command. No deterministic Workflow engine on this ceiling — orchestration is model-driven (see README).",
+  "author": { "name": "Vladimir Novick" },
+  "license": "MIT",
+  "repository": "https://github.com/vnovick/orchestra",
+  "homepage": "https://github.com/vnovick/orchestra",
+  "keywords": ["orchestration", "model-routing", "subagents", "skills", "verification", "multi-agent"]
+}

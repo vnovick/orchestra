@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeShellExecution": [
+      {
+        "command": "sh -c 'input=\"$(cat)\"; case \"$input\" in *\"git commit\"*|*\"git push\"*|*\"git merge\"*|*\"git pull\"*) printf %s \"{\\\"permission\\\":\\\"deny\\\"}\";; *) printf %s \"{\\\"permission\\\":\\\"allow\\\"}\";; esac'",
+        "matcher": "git"
+      }
+    ]
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "name": "orchestra-codex",
+  "version": "0.0.1",
+  "description": "Orchestra's conduct doctrine packaged as a native Codex plugin skill: decompose, route per tier, judge-verify fail-closed, synthesize. Native subagents/profiles remain a manual (non-plugin) install — see README.",
+  "author": { "name": "Vladimir Novick" },
+  "skills": "./skills/"
+}

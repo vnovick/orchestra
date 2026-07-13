@@ -1,0 +1,7 @@
+# orchestra scout profile for Codex CLI
+# Since Codex CLI v0.134.0, profiles are standalone files with top-level keys — no
+# [profiles.name] inline table. Install at $CODEX_HOME/scout.config.toml (usually
+# ~/.codex/scout.config.toml) and select with: codex --profile scout
+
+model = "gpt-5.4-mini"
+model_reasoning_effort = "minimal"

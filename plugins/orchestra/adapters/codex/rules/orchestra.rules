@@ -1,0 +1,24 @@
+# orchestra write-safety (execpolicy) — OPT-IN, session-wide: blocks these for
+# EVERYONE in the session, including you. Install only if you want the contract
+# machine-enforced in Codex: cp this file to ~/.codex/rules/orchestra.rules
+# (or <repo>/.codex/rules/). Remove the file to opt out.
+prefix_rule(
+    pattern = ["git", "commit"],
+    decision = "forbidden",
+    justification = "orchestra write-safety: the human lands every change",
+)
+prefix_rule(
+    pattern = ["git", "push"],
+    decision = "forbidden",
+    justification = "orchestra write-safety: the human lands every change",
+)
+prefix_rule(
+    pattern = ["git", "merge"],
+    decision = "forbidden",
+    justification = "orchestra write-safety: the human lands every change",
+)
+prefix_rule(
+    pattern = ["git", "pull"],
+    decision = "forbidden",
+    justification = "orchestra write-safety: pull is fetch+merge — the human lands every change",
+)

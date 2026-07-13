@@ -1,0 +1,10 @@
+{
+  "name": "orchestra",
+  "version": "0.0.1",
+  "description": "Explicit model-routing orchestration for coding agents. Big model plans, cheap tiers execute, judges verify fail-closed. L1-conformant (Orchestrated Coding spec), L2-ready.",
+  "author": { "name": "Vladimir Novick" },
+  "license": "MIT",
+  "repository": "https://github.com/vnovick/orchestra",
+  "homepage": "https://github.com/vnovick/orchestra",
+  "keywords": ["orchestration", "model-routing", "subagents", "workflows", "verification", "multi-agent"]
+}

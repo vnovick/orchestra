@@ -1,0 +1,21 @@
+{
+  "name": "orchestra-dev",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p jsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "^26.1.0",
+    "typescript": "^5.5.0",
+    "vitest": "^3.0.0"
+  },
+  "pi": {
+    "extensions": ["./plugins/orchestra/adapters/pi/orchestra.ts"],
+    "skills": [
+      "./plugins/orchestra/skills/routing-doctrine",
+      "./plugins/orchestra/skills/verify-before-done"
+    ]
+  }
+}
