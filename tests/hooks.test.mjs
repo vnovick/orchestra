@@ -116,6 +116,18 @@ describe('write-safety hook', () => {
     expect(denied(run(bash('orchestra:coder', 'git --git-dir /repo/.git commit -m x')))).toBe(true)  // separate-arg global option
     expect(run(bash('orchestra:scout', 'git symbolic-ref --short HEAD'))).toBeNull()
   })
+  it('rule 1: cherry-pick, revert, am and rebase create commits, so they are denied for the writer tier too', () => {
+    for (const c of ['git cherry-pick abc123', 'git revert HEAD', 'git am < patch.mbox', 'git rebase main']) {
+      expect(denied(run(bash('orchestra:coder', c))), c).toBe(true)
+    }
+  })
+  it('rules 3+4: protected policy paths are matched after normalizing and case-folding', () => {
+    for (const p of ['/repo/.orchestra/./config.json', '/repo/.orchestra/runs/../config.json', '/repo/.ORCHESTRA/Config.JSON', '/repo/.orchestra//lessons.md']) {
+      expect(denied(run(file('orchestra:coder', 'Write', p))), p).toBe(true)
+    }
+    expect(denied(run({ ...file('orchestra:coder', 'Write', '.orchestra/./config.json'), cwd: '/repo' }))).toBe(true)
+    expect(run(file('orchestra:coder', 'Write', '/repo/.orchestra/runs/r1/report.md'))).toBeNull()
+  })
   it('rule 1: gh repo-selector flag arguments cannot hide pr merge', () => {
     expect(denied(run(bash('orchestra:coder', 'gh -R o/r pr merge 1')))).toBe(true)
     expect(denied(run(bash('orchestra:coder', 'gh pr -R o/r merge 1')))).toBe(true)

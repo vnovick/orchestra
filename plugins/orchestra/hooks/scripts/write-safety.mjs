@@ -9,9 +9,9 @@
 // disable every rule below. Unreadable stdin and any thrown error therefore
 // emit permissionDecision "ask" — the human decides, the call never sails
 // through unexamined.
-import { readFileSync, existsSync } from 'node:fs'
+import { readFileSync, existsSync, realpathSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve, basename } from 'node:path'
 
 const READ_ONLY = new Set([
   'orchestra:scout', 'orchestra:analyst', 'orchestra:planner',
@@ -22,7 +22,9 @@ const FILE_TOOLS = new Set(['Write', 'Edit', 'NotebookEdit'])
 // behind `git commit`: `git update-ref HEAD $(git commit-tree ...)` lands a
 // commit without ever saying "commit", so the porcelain-only set was a bypass.
 // symbolic-ref is handled separately (its one-arg form is a read).
-const GIT_WRITE = new Set(['commit', 'push', 'merge', 'pull', 'commit-tree', 'update-ref', 'fast-import'])
+// cherry-pick, revert, am and rebase also create commits, so they are
+// commits too, not just mutations.
+const GIT_WRITE = new Set(['commit', 'push', 'merge', 'pull', 'commit-tree', 'update-ref', 'fast-import', 'cherry-pick', 'revert', 'am', 'rebase'])
 const GIT_MUTATING = new Set([
   'add', 'apply', 'checkout', 'restore', 'stash', 'clean', 'reset',
   'rm', 'mv', 'cherry-pick', 'revert', 'rebase', 'am', 'worktree', 'switch',
@@ -290,7 +292,15 @@ function hasFileRedirect(command) {
 // in the human lane, as in itervox's referee). Deliberately NOT
 // .orchestra/runs/** — reports and subtask results there are legitimate agent
 // output; `[^\\/]` keeps the match to files directly under .orchestra/.
-const PROTECTED_FILE_RE = /\.orchestra[\\/]+(?:lessons[^\\/]*\.md|[^\\/]+\.json)$/
+const PROTECTED_FILE_RE = /\.orchestra[\\/]+(?:lessons[^\\/]*\.md|[^\\/]+\.json)$/i
+// A file tool's target as the filesystem will see it: resolved against the
+// session cwd (so `.orchestra/./config.json` and `.orchestra/runs/../x.json`
+// normalize), with the parent's symlinks resolved when it exists. Matched
+// case-insensitively, since macOS and Windows filesystems usually are.
+function resolvedTarget(target, cwd) {
+  const abs = resolve(typeof cwd === 'string' && cwd ? cwd : '/', target.replace(/\\/g, '/'))
+  try { return join(realpathSync(dirname(abs)), basename(abs)) } catch { return abs }
+}
 const PROTECTED_RE = /\.orchestra[\\/]+(?:lessons[^\\/\s'"]*\.md|[^\\/\s'"]+\.json)/
 const PROTECTED_WRITE_HEADS = new Set(['tee', 'cp', 'mv', 'dd', 'install', 'rsync', 'ln', 'truncate'])
 // A redirect whose TARGET is a protected file — `> f`, `>> f`, `2> f`, with an
@@ -318,7 +328,7 @@ function main() {
   if (FILE_TOOLS.has(tool)) {
     const target = String(toolInput.file_path ?? toolInput.notebook_path ?? '')
     // Rules 3 + 4 — lessons and policy-file integrity for ANY orchestra agent.
-    if (PROTECTED_FILE_RE.test(target)) deny(protectedReason(agentType, target))
+    if (PROTECTED_FILE_RE.test(target) || PROTECTED_FILE_RE.test(resolvedTarget(target, input.cwd))) deny(protectedReason(agentType, target))
     // Rule 2a — read-only tiers never edit files.
     if (READ_ONLY.has(agentType)) {
       deny(`orchestra write-safety: ${agentType} is a read-only tier and may not use ${tool}. Report proposed changes in your output instead.`)

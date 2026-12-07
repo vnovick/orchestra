@@ -36,6 +36,8 @@ if (typeof input.runId !== 'string' || input.runId.trim() === '') {
 }
 const allowWrite = input.write === true
 const maxRounds = input.maxRounds ?? 2
+// Rework attempts per rejected implementation (0 turns the loop off).
+const maxRework = Number.isInteger(input.maxRework) && input.maxRework >= 0 ? input.maxRework : 2
 const runId = input.runId
 const priorRuns = Array.isArray(input.priorRuns) ? input.priorRuns : []
 const seeds = Array.isArray(input.seeds) ? input.seeds : []
@@ -196,6 +198,94 @@ function verdictToRecord(st, output, verdict) {
   return { id: st.id, class: st.class, status: 'confirmed', output, verdict }
 }
 
+// Judge one implementation attempt. Returns the subtask's record: refuted
+// (placeholder scan, failing gate, failing triad, or the judge's own
+// refutation), unverified (no or malformed evidence) or confirmed. On a
+// rework, `sfx` labels the judge and `prior` is why the last attempt failed.
+async function judgeImplementation(st, output, sfx = '', prior = null) {
+  // Deterministic pre-judge gate: stub markers in the coder's own report
+  // refute immediately — no judge spent on work that self-reports gaps.
+  const reportText = typeof output === 'string' ? output : JSON.stringify(output)
+  const stubs = scanPlaceholders(reportText)
+  if (stubs.length > 0) {
+    return {
+      id: st.id, class: st.class, status: 'refuted', output,
+      reason: `placeholder scan: ${stubs.join(', ')} in coder report (deterministic pre-judge gate)`,
+      verdict: { refuted: true, reason: 'placeholder scan', scanner: true },
+    }
+  }
+  const gateCmd = gates.length
+    ? `node <plugin root>/scripts/run-gates.mjs ${gates.map(shQuote).join(' ')}`
+    : `node <plugin root>/scripts/run-gates.mjs '<each gate you discovered>'`
+  const verdict = await agent(
+    `Adversarially verify this implemented change. Try to break it. Run the gates and quote output.\n` +
+    (prior ? `This is a rework: the previous attempt was rejected for: ${prior}. Check that this reason is actually fixed, and refute if any test, gate or CI config was skipped, deleted or weakened to get green.\n` : '') +
+    `Gate evidence is exit codes, not prose: in the change's worktree run \`${gateCmd}\` ` +
+    `(the orchestra plugin's scripts/ directory, next to placeholder-scan.mjs) and copy its JSON "gates" array VERBATIM into gateResults ` +
+    `as {command, exitCode} — do not edit, round, or omit entries; a gate that could not run is exitCode null. ` +
+    (gates.length ? `Every configured gate must appear in gateResults. ` : `No gates are configured: discover the repo's real gates and run them through run-gates.mjs; if you find none, report gateResults: [] — the engine treats that as unverified, never confirmed. `) +
+    `\n` +
+    (worktreeSetup ? `The change is in a fresh worktree — run \`${worktreeSetup}\` before the gates so they can execute; if setup or any gate cannot run, the truth check is "unknown", never "pass".\n` : '') +
+    `Report each triad check: truth = the claimed behavior demonstrably holds (quoted gate/command output); ` +
+    `artifact = the claimed files exist with non-trivial content; ` +
+    `wiring = the change is actually connected (imported/called/registered, not orphaned). ` +
+    `Anything you cannot positively establish is "unknown" — never round up.\n` +
+    `Subtask: ${st.prompt}\nGates: ${gates.join(' && ') || 'discover from the repo (package.json scripts or equivalent)'}\n` +
+    `Coder report:\n${reportText}`,
+    { agentType: 'orchestra:judge', effort: 'high', schema: IMPL_VERDICT_SCHEMA, label: `judge:${st.id}${sfx}`, phase: 'Verify' }
+  )
+  // Belt: an implementation verdict requires the well-formed truth/artifact/wiring
+  // triad to confirm. A loose runtime can hand back a verdict that skips the schema
+  // entirely — that must never round up to confirmed (fail-closed, not fail-open).
+  if (verdict !== null && verdict !== undefined && typeof verdict.refuted === 'boolean' && verdict.refuted === false) {
+    const checks = verdict.checks
+    if (checks !== null && typeof checks === 'object' && !Array.isArray(checks)) {
+      const bad = ['truth', 'artifact', 'wiring'].filter((k) => checks[k] !== 'pass')
+      // Second belt: "pass" requires exit-code evidence for every configured
+      // gate. A non-zero exit refutes outright (even over a passing triad);
+      // missing/null/empty evidence can only ever be unverified.
+      const gateCheck = judgeGateEvidence(verdict.gateResults, gates)
+      if (gateCheck.verdict === 'fail') {
+        return { id: st.id, class: st.class, status: 'refuted', output, reason: gateCheck.reason, verdict }
+      } else if (bad.length > 0) {
+        return {
+          id: st.id, class: st.class, status: 'refuted', output,
+          reason: `triad check failed: ${bad.join(', ')} (engine belt — non-pass checks refute)`,
+          verdict,
+        }
+      } else if (gateCheck.verdict !== 'pass') {
+        return { id: st.id, class: st.class, status: 'unverified', output, reason: gateCheck.reason, verdict }
+      }
+      return { id: st.id, class: st.class, status: 'confirmed', output, verdict }
+    }
+    return {
+      id: st.id, class: st.class, status: 'unverified', output,
+      reason: 'implementation verdict missing the truth/artifact/wiring triad (schema not enforced) — fail-closed',
+      verdict,
+    }
+  }
+  return verdictToRecord(st, output, verdict)
+}
+
+// The rework brief: why the previous attempt was rejected, its gate exit
+// codes, and its report (which names its worktree), capped like a handoff.
+// Each attempt runs in a fresh isolated worktree and starts from the
+// previous attempt's diff.
+function reworkBlock(st, record, n) {
+  let prev = record.output === undefined ? '(no report)' : typeof record.output === 'string' ? record.output : JSON.stringify(record.output)
+  if (prev.length > HANDOFF_CAP) prev = `${prev.slice(0, HANDOFF_CAP)}\n[… truncated: ${prev.length - HANDOFF_CAP} more chars]`
+  const gateResults = Array.isArray(record.verdict?.gateResults) && record.verdict.gateResults.length
+    ? `\nGate exit codes from the judge: ${JSON.stringify(record.verdict.gateResults)}`
+    : ''
+  return `## Rework ${n} of ${maxRework}: the judge rejected the previous attempt\n` +
+    `Reason: ${record.reason}${gateResults}\n` +
+    `Previous attempt's report:\n${prev}\n\n` +
+    `You are in a fresh isolated worktree. Start from the previous attempt: apply its diff from the worktree its report names ` +
+    `(\`git -C <that worktree> diff HEAD | git apply\`), or redo it if that worktree is gone. Then fix exactly what was rejected. ` +
+    `Make the real check pass: never skip, delete or weaken a test, a gate or CI config to get green — the judge refutes that on sight. ` +
+    `If the rejection is wrong or you cannot fix it, say so plainly instead of papering over it.\n\n## The original subtask\n`
+}
+
 async function runSubtask(st) {
   const r = ROUTING_TABLE[st.class]
   log(`route: ${st.id} [${st.class}] → ${r.agentType} (effort ${r.effort}${r.isolation ? ', worktree' : ''})`)
@@ -209,71 +299,23 @@ async function runSubtask(st) {
   if (output === null) { results[st.id] = { id: st.id, class: st.class, status: 'unverified', reason: 'agent died' }; return }
 
   if (st.class === 'implementation') {
-    // Deterministic pre-judge gate: stub markers in the coder's own report
-    // refute immediately — no judge spent on work that self-reports gaps.
-    const reportText = typeof output === 'string' ? output : JSON.stringify(output)
-    const stubs = scanPlaceholders(reportText)
-    if (stubs.length > 0) {
-      results[st.id] = {
-        id: st.id, class: st.class, status: 'refuted', output,
-        reason: `placeholder scan: ${stubs.join(', ')} in coder report (deterministic pre-judge gate)`,
-        verdict: { refuted: true, reason: 'placeholder scan', scanner: true },
-      }
-      return
+    let record = await judgeImplementation(st, output)
+    // Back to work: a rejected change goes back to a coder with the judge's
+    // reason, up to maxRework times, then stays refuted. Only refuted loops —
+    // unverified means nobody could tell, and unknown blocks, it doesn't retry.
+    const rejected = []
+    for (let n = 1; record.status === 'refuted' && n <= maxRework && !budgetLow(); n++) {
+      rejected.push({ attempt: n, reason: record.reason })
+      log(`rework: ${st.id} attempt ${n + 1} of ${maxRework + 1} — ${record.reason}`)
+      const again = await agent(
+        `${reworkBlock(st, record, n)}${handoffBlock(st)}${st.prompt}${gateLine}${setupLine}${contextBlock}`,
+        { ...opts, label: `implementation:${st.id}:rework${n}` }
+      )
+      if (again === null) { record = { id: st.id, class: st.class, status: 'unverified', reason: `agent died on rework ${n}` }; break }
+      record = await judgeImplementation(st, again, `:rework${n}`, rejected[rejected.length - 1].reason)
     }
-    const gateCmd = gates.length
-      ? `node <plugin root>/scripts/run-gates.mjs ${gates.map(shQuote).join(' ')}`
-      : `node <plugin root>/scripts/run-gates.mjs '<each gate you discovered>'`
-    const verdict = await agent(
-      `Adversarially verify this implemented change. Try to break it. Run the gates and quote output.\n` +
-      `Gate evidence is exit codes, not prose: in the change's worktree run \`${gateCmd}\` ` +
-      `(the orchestra plugin's scripts/ directory, next to placeholder-scan.mjs) and copy its JSON "gates" array VERBATIM into gateResults ` +
-      `as {command, exitCode} — do not edit, round, or omit entries; a gate that could not run is exitCode null. ` +
-      (gates.length ? `Every configured gate must appear in gateResults. ` : `No gates are configured: discover the repo's real gates and run them through run-gates.mjs; if you find none, report gateResults: [] — the engine treats that as unverified, never confirmed. `) +
-      `\n` +
-      (worktreeSetup ? `The change is in a fresh worktree — run \`${worktreeSetup}\` before the gates so they can execute; if setup or any gate cannot run, the truth check is "unknown", never "pass".\n` : '') +
-      `Report each triad check: truth = the claimed behavior demonstrably holds (quoted gate/command output); ` +
-      `artifact = the claimed files exist with non-trivial content; ` +
-      `wiring = the change is actually connected (imported/called/registered, not orphaned). ` +
-      `Anything you cannot positively establish is "unknown" — never round up.\n` +
-      `Subtask: ${st.prompt}\nGates: ${gates.join(' && ') || 'discover from the repo (package.json scripts or equivalent)'}\n` +
-      `Coder report:\n${reportText}`,
-      { agentType: 'orchestra:judge', effort: 'high', schema: IMPL_VERDICT_SCHEMA, label: `judge:${st.id}`, phase: 'Verify' }
-    )
-    // Belt: an implementation verdict requires the well-formed truth/artifact/wiring
-    // triad to confirm. A loose runtime can hand back a verdict that skips the schema
-    // entirely — that must never round up to confirmed (fail-closed, not fail-open).
-    if (verdict !== null && verdict !== undefined && typeof verdict.refuted === 'boolean' && verdict.refuted === false) {
-      const checks = verdict.checks
-      if (checks !== null && typeof checks === 'object' && !Array.isArray(checks)) {
-        const bad = ['truth', 'artifact', 'wiring'].filter((k) => checks[k] !== 'pass')
-        // Second belt: "pass" requires exit-code evidence for every configured
-        // gate. A non-zero exit refutes outright (even over a passing triad);
-        // missing/null/empty evidence can only ever be unverified.
-        const gateCheck = judgeGateEvidence(verdict.gateResults, gates)
-        if (gateCheck.verdict === 'fail') {
-          results[st.id] = { id: st.id, class: st.class, status: 'refuted', output, reason: gateCheck.reason, verdict }
-        } else if (bad.length > 0) {
-          results[st.id] = {
-            id: st.id, class: st.class, status: 'refuted', output,
-            reason: `triad check failed: ${bad.join(', ')} (engine belt — non-pass checks refute)`,
-            verdict,
-          }
-        } else if (gateCheck.verdict !== 'pass') {
-          results[st.id] = { id: st.id, class: st.class, status: 'unverified', output, reason: gateCheck.reason, verdict }
-        } else {
-          results[st.id] = { id: st.id, class: st.class, status: 'confirmed', output, verdict }
-        }
-      } else {
-        results[st.id] = {
-          id: st.id, class: st.class, status: 'unverified', output,
-          reason: 'implementation verdict missing the truth/artifact/wiring triad (schema not enforced) — fail-closed',
-          verdict,
-        }
-      }
-      return
-    }
-    results[st.id] = verdictToRecord(st, output, verdict)
+    if (rejected.length > 0) record = { ...record, attempts: rejected.length + 1, rejected }
+    results[st.id] = record
   } else if (st.verify) {
     const verdict = await agent(
       `Adversarially verify this claim/finding — try to prove it is a false positive. Default to refuted when uncertain.\n` +

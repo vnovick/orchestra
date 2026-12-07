@@ -101,13 +101,15 @@ flowchart TD
     PS -->|"TODO / not-implemented / skipped-test"| REF1["refuted — no judge spent"]
     PS -->|"clean"| JG["judge — run gates, quote output"]
     JG --> TRI{"triad verdict: truth / artifact / wiring"}
-    TRI -->|"any check ≠ pass"| REF2["refuted (engine belt)"]
+    TRI -->|"any check ≠ pass / gate exit ≠ 0"| REF2["refuted (engine belt)"]
+    REF1 -->|"rework ≤ maxRework (default 2)"| CO
+    REF2 -->|"reason + gate exit codes"| CO
     TRI -->|"triad missing / verdict malformed"| UNV["unverified — fail-closed"]
     TRI -->|"judge died"| UNV
     TRI -->|"all pass + not refuted"| CONF["confirmed"]
 ```
 
-Every non-green path lands as `refuted` or `unverified`, never `confirmed` — a judge can't confirm by omission, and an implementation verdict without the full triad is treated as un-enforced and demoted. Enforcement strength varies by harness (hook on Claude Code, per-agent permissions on OpenCode, a run-scoped guard on Pi, opt-in policy files elsewhere) — see the [Verification](#verification) section.
+A refuted change goes back to a coder with the judge's reason and the gate exit codes, starting from the previous attempt's diff in a fresh worktree; after `maxRework` reworks (default 2) it stays refuted. `unverified` never loops. Every non-green path lands as `refuted` or `unverified`, never `confirmed` — a judge can't confirm by omission, and an implementation verdict without the full triad is treated as un-enforced and demoted. Enforcement strength varies by harness (hook on Claude Code, per-agent permissions on OpenCode, a run-scoped guard on Pi, opt-in policy files elsewhere) — see the [Verification](#verification) section.
 
 ## How it routes
 

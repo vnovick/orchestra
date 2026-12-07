@@ -4,8 +4,10 @@ import { runWorkflow } from './harness.mjs'
 const ENGINE = new URL('../plugins/orchestra/workflows/conductor.js', import.meta.url).pathname
 const impl = (id) => ({ id, class: 'implementation', prompt: `do ${id}`, dependsOn: [], writeIntent: true, verify: true })
 
+// Rework attempts (label suffix :reworkN) get the same canned output as the
+// first attempt, so a refutation here stays refuted through every rework.
 const stub = (coderOutput, judgeVerdict) => (prompt, opts) => {
-  const l = opts.label ?? ''
+  const l = (opts.label ?? '').replace(/:rework\d+$/, '')
   if (l === 'triage') return { subtasks: [impl('i1')] }
   if (l === 'gap-check') return { subtasks: [] }
   if (l === 'implementation:i1') return coderOutput
@@ -177,5 +179,77 @@ describe('conductor: gate-evidence engine belt (no exit code, no pass)', () => {
     const { result } = await gateCase(['pnpm test'], [null, { command: 'pnpm test', exitCode: 0 }])
     expect(result.results.i1.status).toBe('unverified')
     expect(result.results.i1.reason).toMatch(/malformed/)
+  })
+})
+
+describe('conductor: rejected work goes back to the coder', () => {
+  const PASS = { refuted: false, reason: 'holds', checks: { truth: 'pass', artifact: 'pass', wiring: 'pass' }, gateResults: [{ command: 'pnpm test', exitCode: 0 }] }
+  const RED = { refuted: false, reason: 'looks fine', checks: { truth: 'pass', artifact: 'pass', wiring: 'pass' }, gateResults: [{ command: 'pnpm test', exitCode: 1 }] }
+  // judges: verdicts in call order for judge:i1, judge:i1:rework1, …
+  const seq = (judges, coders = []) => {
+    let j = 0
+    let c = 0
+    return (prompt, opts) => {
+      const l = opts.label ?? ''
+      if (l === 'triage') return { subtasks: [impl('i1')] }
+      if (l === 'gap-check') return { subtasks: [] }
+      if (l.startsWith('implementation:i1')) { c++; return c <= coders.length ? coders[c - 1] : `attempt ${c} done, worktree /tmp/wt${c}` }
+      if (l.startsWith('judge:i1')) return judges[j++]
+      if (l === 'synthesize') return 'REPORT'
+      return `out:${l}`
+    }
+  }
+  const run = (agentStub, extra = {}) => runWorkflow(ENGINE, { args: { task: 't', write: true, runId: 'r', gates: ['pnpm test'], ...extra }, agentStub })
+
+  it('a failing gate sends it back with the reason and exit codes; a passing rework is confirmed', async () => {
+    const { result, calls } = await run(seq([RED, PASS]))
+    expect(result.results.i1.status).toBe('confirmed')
+    expect(result.results.i1.attempts).toBe(2)
+    expect(result.results.i1.rejected[0].reason).toMatch(/exit 1/)
+    const rework = calls.find((c) => c.opts.label === 'implementation:i1:rework1')
+    expect(rework.prompt).toMatch(/^## Rework 1 of 2/)
+    expect(rework.prompt).toMatch(/exit 1/)
+    expect(rework.prompt).toMatch(/"exitCode":1/)
+    expect(rework.prompt).toMatch(/attempt 1 done, worktree \/tmp\/wt1/)
+    expect(rework.prompt).toMatch(/do i1/)
+    expect(rework.opts.isolation).toBe('worktree')
+    const judge2 = calls.find((c) => c.opts.label === 'judge:i1:rework1')
+    expect(judge2.prompt).toMatch(/This is a rework/)
+    expect(judge2.prompt).toMatch(/weakened/)
+  })
+
+  it('stays refuted after maxRework reworks (default 2: three attempts in all)', async () => {
+    const { result, calls } = await run(seq([RED, RED, RED, PASS]))
+    expect(result.results.i1.status).toBe('refuted')
+    expect(result.results.i1.attempts).toBe(3)
+    expect(calls.filter((c) => c.opts.label?.startsWith('implementation:i1'))).toHaveLength(3)
+  })
+
+  it('maxRework: 0 turns the loop off', async () => {
+    const { result, calls } = await run(seq([RED, PASS]), { maxRework: 0 })
+    expect(result.results.i1.status).toBe('refuted')
+    expect(result.results.i1.attempts).toBeUndefined()
+    expect(calls.some((c) => c.opts.label === 'implementation:i1:rework1')).toBe(false)
+  })
+
+  it('unverified does not loop: unknown blocks, it does not retry', async () => {
+    const noEvidence = { ...PASS, gateResults: [] }
+    const { result, calls } = await run(seq([noEvidence, PASS]))
+    expect(result.results.i1.status).toBe('unverified')
+    expect(calls.some((c) => c.opts.label === 'implementation:i1:rework1')).toBe(false)
+  })
+
+  it('a placeholder-scan rejection is reworked too, without a judge on the stubbed attempt', async () => {
+    const { result, calls } = await run(seq([PASS], ['done. TODO: wire the handler']))
+    expect(result.results.i1.status).toBe('confirmed')
+    expect(result.results.i1.rejected[0].reason).toMatch(/placeholder scan/)
+    expect(calls.filter((c) => c.opts.label?.startsWith('judge:i1'))).toHaveLength(1)
+  })
+
+  it('a coder that dies on rework leaves the subtask unverified, not refuted or confirmed', async () => {
+    const { result } = await run(seq([RED], ['attempt 1 done', null]))
+    expect(result.results.i1.status).toBe('unverified')
+    expect(result.results.i1.reason).toMatch(/died on rework 1/)
+    expect(result.results.i1.attempts).toBe(2)
   })
 })
