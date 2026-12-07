@@ -94,16 +94,56 @@ const PLACEHOLDER_PATTERNS = [
 const scanPlaceholders = (text) => PLACEHOLDER_PATTERNS.filter(([, re]) => re.test(text)).map(([name]) => name)
 
 const CHECK = { type: 'string', enum: ['pass', 'fail', 'unknown'] }
+// gateResults: per-gate exit codes, copied verbatim from scripts/run-gates.mjs
+// output. A "pass" used to rest on the judge's prose alone (truth:'pass'),
+// and with zero gates there was nothing behind it at all. Exit codes are the
+// evidence; null = the gate could not run (never a pass).
+const GATE_RESULT = {
+  type: 'object', required: ['command', 'exitCode'], additionalProperties: false,
+  properties: { command: { type: 'string' }, exitCode: { type: ['integer', 'null'] } },
+}
 const IMPL_VERDICT_SCHEMA = {
-  type: 'object', required: ['refuted', 'reason', 'checks'], additionalProperties: false,
+  type: 'object', required: ['refuted', 'reason', 'checks', 'gateResults'], additionalProperties: false,
   properties: {
     refuted: { type: 'boolean' }, reason: { type: 'string' },
     checks: {
       type: 'object', required: ['truth', 'artifact', 'wiring'], additionalProperties: false,
       properties: { truth: CHECK, artifact: CHECK, wiring: CHECK },
     },
+    gateResults: { type: 'array', items: GATE_RESULT },
   },
 }
+
+// Engine belt over the judge's gate evidence (pattern: itervox referee —
+// exit codes decide, any error blocks; no criteria is INCONCLUSIVE, never
+// CONFIRMED). Returns
+//   { verdict: 'pass' }                     every configured gate ran, all exit 0
+//   { verdict: 'fail', reason }             any gate has a non-zero integer exit
+//   { verdict: 'unknown', reason }          anything else — missing/empty/null/malformed
+// Exit codes are compared with Number.isInteger + strict equality: "0", 0.0-ish
+// strings, or booleans are malformed, not passes.
+function judgeGateEvidence(gateResults, configured) {
+  if (!Array.isArray(gateResults) || gateResults.length === 0) {
+    return { verdict: 'unknown', reason: 'no gate evidence — nothing to check is inconclusive, not a pass' }
+  }
+  const malformed = gateResults.filter((g) => g === null || typeof g !== 'object' || typeof g.command !== 'string')
+  if (malformed.length > 0) return { verdict: 'unknown', reason: 'gate evidence malformed (schema not enforced) — fail-closed' }
+  const failed = gateResults.filter((g) => Number.isInteger(g.exitCode) && g.exitCode !== 0)
+  if (failed.length > 0) {
+    return { verdict: 'fail', reason: `gate failed: ${failed.map((g) => `\`${g.command}\` exit ${g.exitCode}`).join(', ')} (engine belt — non-zero exit refutes)` }
+  }
+  const noCode = gateResults.filter((g) => g.exitCode !== 0)
+  if (noCode.length > 0) {
+    return { verdict: 'unknown', reason: `gate could not run / no exit code: ${noCode.map((g) => `\`${g.command}\``).join(', ')} — inconclusive, not a pass` }
+  }
+  const ran = new Set(gateResults.map((g) => g.command.trim()))
+  const missing = configured.filter((c) => !ran.has(String(c).trim()))
+  if (missing.length > 0) {
+    return { verdict: 'unknown', reason: `no gate evidence for configured gate(s): ${missing.map((c) => `\`${c}\``).join(', ')} — inconclusive, not a pass` }
+  }
+  return { verdict: 'pass' }
+}
+const shQuote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`
 
 const budgetLow = () => budget.total !== null && budget.remaining() < BUDGET_FLOOR
 const contextBlock =
@@ -165,7 +205,7 @@ async function runSubtask(st) {
   const setupLine = r.isolation && worktreeSetup
     ? `\nYour worktree is a fresh checkout with no installed dependencies or generated files — run this setup command first so the gates can execute: ${worktreeSetup}. If setup fails, the gates cannot verify the change: say so and report unverified, never confirmed.`
     : ''
-  const output = await agent(`${st.prompt}${gateLine}${setupLine}${contextBlock}`, opts)
+  const output = await agent(`${handoffBlock(st)}${st.prompt}${gateLine}${setupLine}${contextBlock}`, opts)
   if (output === null) { results[st.id] = { id: st.id, class: st.class, status: 'unverified', reason: 'agent died' }; return }
 
   if (st.class === 'implementation') {
@@ -181,8 +221,16 @@ async function runSubtask(st) {
       }
       return
     }
+    const gateCmd = gates.length
+      ? `node <plugin root>/scripts/run-gates.mjs ${gates.map(shQuote).join(' ')}`
+      : `node <plugin root>/scripts/run-gates.mjs '<each gate you discovered>'`
     const verdict = await agent(
       `Adversarially verify this implemented change. Try to break it. Run the gates and quote output.\n` +
+      `Gate evidence is exit codes, not prose: in the change's worktree run \`${gateCmd}\` ` +
+      `(the orchestra plugin's scripts/ directory, next to placeholder-scan.mjs) and copy its JSON "gates" array VERBATIM into gateResults ` +
+      `as {command, exitCode} — do not edit, round, or omit entries; a gate that could not run is exitCode null. ` +
+      (gates.length ? `Every configured gate must appear in gateResults. ` : `No gates are configured: discover the repo's real gates and run them through run-gates.mjs; if you find none, report gateResults: [] — the engine treats that as unverified, never confirmed. `) +
+      `\n` +
       (worktreeSetup ? `The change is in a fresh worktree — run \`${worktreeSetup}\` before the gates so they can execute; if setup or any gate cannot run, the truth check is "unknown", never "pass".\n` : '') +
       `Report each triad check: truth = the claimed behavior demonstrably holds (quoted gate/command output); ` +
       `artifact = the claimed files exist with non-trivial content; ` +
@@ -199,12 +247,20 @@ async function runSubtask(st) {
       const checks = verdict.checks
       if (checks !== null && typeof checks === 'object' && !Array.isArray(checks)) {
         const bad = ['truth', 'artifact', 'wiring'].filter((k) => checks[k] !== 'pass')
-        if (bad.length > 0) {
+        // Second belt: "pass" requires exit-code evidence for every configured
+        // gate. A non-zero exit refutes outright (even over a passing triad);
+        // missing/null/empty evidence can only ever be unverified.
+        const gateCheck = judgeGateEvidence(verdict.gateResults, gates)
+        if (gateCheck.verdict === 'fail') {
+          results[st.id] = { id: st.id, class: st.class, status: 'refuted', output, reason: gateCheck.reason, verdict }
+        } else if (bad.length > 0) {
           results[st.id] = {
             id: st.id, class: st.class, status: 'refuted', output,
             reason: `triad check failed: ${bad.join(', ')} (engine belt — non-pass checks refute)`,
             verdict,
           }
+        } else if (gateCheck.verdict !== 'pass') {
+          results[st.id] = { id: st.id, class: st.class, status: 'unverified', output, reason: gateCheck.reason, verdict }
         } else {
           results[st.id] = { id: st.id, class: st.class, status: 'confirmed', output, verdict }
         }
@@ -228,6 +284,33 @@ async function runSubtask(st) {
   } else {
     results[st.id] = { id: st.id, class: st.class, status: 'unverified', output, reason: 'verification waived by triage', waived: true }
   }
+}
+
+// --- prior-subtask handoffs ---------------------------------------------------
+// A dependent used to start blind: dependsOn only gated SCHEDULING, so the
+// prerequisite's output never reached the agent that builds on it (pattern:
+// Itervox "Prior Agent Handoffs"). Each prerequisite's id, status and output
+// is prepended, capped per entry so one chatty prerequisite cannot crowd out
+// the actual task. Waived prerequisites are labeled UNVERIFIED in capitals —
+// the scheduler lets them through, but their content is a lead, not a fact.
+const HANDOFF_CAP = 4000
+function handoffBlock(st) {
+  const deps = Array.isArray(st.dependsOn) ? st.dependsOn : []
+  if (deps.length === 0) return ''
+  const entries = deps.map((id) => {
+    const r = results[id]
+    if (!r) return `### ${id} — status: MISSING (no result recorded; do not assume it ran)`
+    const label = r.status === 'confirmed'
+      ? 'confirmed (independently verified)'
+      : `${String(r.status).toUpperCase()}${r.waived ? ' — UNVERIFIED: verification was waived by triage; treat as an unchecked lead, NOT as fact — re-check anything you rely on' : ''}${r.reason ? ` (${r.reason})` : ''}`
+    let text = r.output === undefined ? '(no output)' : typeof r.output === 'string' ? r.output : JSON.stringify(r.output)
+    if (typeof text !== 'string') text = String(text)
+    if (text.length > HANDOFF_CAP) {
+      text = `${text.slice(0, HANDOFF_CAP)}\n[… truncated: ${text.length - HANDOFF_CAP} more chars of ${id}'s output omitted (cap ${HANDOFF_CAP}); the full output stays in this run's results; re-derive anything you need from the repo]`
+    }
+    return `### ${id} — status: ${label}\n${text}`
+  })
+  return `## Prior subtask handoffs (outputs of the subtasks this one depends on)\n${entries.join('\n\n')}\n\n## Your subtask\n`
 }
 
 // --- wave scheduler with D4 fail-safe ---------------------------------------

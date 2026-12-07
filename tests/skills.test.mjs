@@ -135,4 +135,43 @@ describe('skills', () => {
       expect(init).toContain(h)                                    // harness detection targets
     }
   })
+  it('verify-before-done carries the itervox evidence lessons (can-fail, tree-bound, read-only verifier)', async () => {
+    const src = await read('plugins/orchestra/skills/verify-before-done/SKILL.md')
+    expect(src).toMatch(/evidence only if it can fail/i)
+    expect(src).toMatch(/fail on the merge base/i)
+    expect(src).toMatch(/binds to the tree/i)
+    expect(src).toMatch(/git status --porcelain/)
+    expect(src).toMatch(/read-only/i)
+    expect(src).toMatch(/counts as a block/i)
+  })
+  it('review-pr carries the lane, check-the-checks, and fail-closed review contracts', async () => {
+    const src = await read('plugins/orchestra/skills/review-pr/SKILL.md')
+    expect(src).toMatch(/^---\nname: review-pr\n/)
+    expect(src).toMatch(/description: ".{40,}"/)
+    for (const lane of ['auto', 'second-opinion', 'human']) expect(src).toContain(`**${lane}**`)
+    expect(src).toMatch(/most sensitive file decides/i)
+    expect(src).toMatch(/never by a name heuristic/i)
+    expect(src).toMatch(/continue-on-error/)
+    expect(src).toMatch(/git rev-parse HEAD/)                    // tamper check
+    expect(src).toMatch(/any-block/)                            // quorum
+    expect(src).toMatch(/fail on the merge base/i)
+    expect(src).toMatch(/breaking change/i)
+    expect(src).toMatch(/refuted:/)                             // lessons feed review
+    expect(src).toMatch(/NEVER commit, push, or merge/)
+  })
+  it('goal-loop carries the round protocol and termination rule', async () => {
+    const src = await read('plugins/orchestra/skills/goal-loop/SKILL.md')
+    expect(src).toMatch(/^---\nname: goal-loop\n/)
+    expect(src).toMatch(/description: ".{40,}"/)
+    expect(src).toMatch(/Round 0/)
+    expect(src).toMatch(/zero\*\* new gaps/)
+    expect(src).toMatch(/requires another round/)
+    expect(src).toMatch(/refutedTrail/)
+    expect(src).toMatch(/exhaustive: false/)
+  })
+  it('conduct feeds refuted lessons to bug-hunt as falsePositives', async () => {
+    const src = await read('plugins/orchestra/skills/conduct/SKILL.md')
+    expect(src).toMatch(/falsePositives/)
+    expect(src).toMatch(/refuted:/)
+  })
 })

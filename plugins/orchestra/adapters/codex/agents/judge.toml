@@ -20,7 +20,11 @@ Verdicts are the triad — truth (behavior holds, quoted gate output), artifact 
 non-trivial), wiring (the change is connected — imported/called/registered, not orphaned);
 unknown is not pass. Also run the placeholder scanner (`node <plugin
 root>/scripts/placeholder-scan.mjs`) in the change's worktree and quote its output — findings
-are grounds to refute by themselves.
+are grounds to refute by themselves. Gate evidence is exit codes, not prose: run the gates
+through `node <plugin root>/scripts/run-gates.mjs '<gate 1>' '<gate 2>' …` and copy its JSON
+`gates` array verbatim into `gateResults` as {command, exitCode}. Any non-zero exit refutes; a
+missing configured gate, a null exit code, or an empty gateResults is unverified — nothing
+checked is inconclusive, not a pass.
 
 Rules:
 - Evidence = quoted command output or quoted file content at a cited path. Reasoning alone

@@ -7,10 +7,10 @@ One section per supported harness. Each links to its adapter's README for the fu
 
 ```
 /plugin marketplace add vnovick/orchestra
-/plugin install orchestra@orchestra
+/plugin install orchestra@vnovick
 ```
 
-The second command is `plugin@marketplace` (both happen to be named `orchestra`); it installs
+The second command is `plugin@marketplace` (the `orchestra` plugin from the `vnovick` marketplace); it installs
 *and* enables the plugin non-interactively — no manual enable step, just restart or reload your
 session to pick it up. Optionally run `/orchestra:init` in your repo to scaffold
 `.orchestra/` (run history, `lessons.md`) and cache probed seed tools and gate commands to
@@ -26,7 +26,9 @@ via the Agent tool instead; see the root README's Usage section for detail.
 
 **Enforcement:** on by default — `plugins/orchestra/hooks/hooks.json` +
 `hooks/scripts/write-safety.mjs` deny `git commit`/`push`/`merge` from orchestra's own
-agents; opt out per repo via `.orchestra/config.json`'s `enforcement.blockGitWrites: false`.
+agents; opt out per repo via `.orchestra/config.json`'s `enforcement.blockGitWrites: false`
+— read from the committed `HEAD` copy, not the working tree (`git add -f` it if `.orchestra/` is
+gitignored).
 
 ## Cursor
 

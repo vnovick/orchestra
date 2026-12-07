@@ -14,7 +14,7 @@ Legend: **[BLOCKER]** must pass before claiming the feature works · **[e2e]** e
 
 ```
 /plugin marketplace add vnovick/orchestra
-/plugin install orchestra@orchestra
+/plugin install orchestra@vnovick
 ```
 Restart the session. **PASS if:** `/orchestra:init` appears as a command and the six `orchestra:*` agents are dispatchable. **FAIL** → the manifest/marketplace resolution is wrong (check `.claude-plugin/marketplace.json`).
 
@@ -42,7 +42,7 @@ Run any write-mode conduct. When it finishes, **`git status` the main working tr
 
 ## 5. [BLOCKER] Pillar 3 — fail-closed verification holds end-to-end
 
-Run a write-mode conduct that implements something with a **real, quotable gate result**. In the run report, **PASS if:** each implementation result is `confirmed` only with a judge verdict carrying a truth/artifact/wiring triad (all pass) plus quoted gate output; anything else is `unverified`/`refuted`. Then plant a **stub** (a `// TODO` or `throw new Error('not implemented')`) in a coder change and confirm the **placeholder scanner refutes it before a judge is spent**. The code hardening guarantees the belt regardless of schema strictness, but confirm the judge is actually running gates, not asserting.
+Run a write-mode conduct that implements something with a **real, quotable gate result**. In the run report, **PASS if:** each implementation result is `confirmed` only with a judge verdict carrying a truth/artifact/wiring triad (all pass) plus `gateResults` copied from `scripts/run-gates.mjs` with every configured gate at exit 0; anything else is `unverified`/`refuted`. Then plant a **stub** (a `// TODO` or `throw new Error('not implemented')`) in a coder change and confirm the **placeholder scanner refutes it before a judge is spent**. The code hardening guarantees the belt regardless of schema strictness, but confirm the judge is actually running gates, not asserting.
 
 ## 6. [e2e] Read-task, bug-hunt, and the classic fail-closed check
 

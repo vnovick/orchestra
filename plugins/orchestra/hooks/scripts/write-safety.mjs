@@ -2,7 +2,15 @@
 // orchestra write-safety hook (PreToolUse). Denies contract-violating tool
 // calls from orchestra's own agents; calls without an orchestra agent_type
 // (the user's session, other plugins' agents) are never touched.
+//
+// Fail-closed contract (ported from itervox's `cmd/itervox/hook_cmd.go`: "a
+// failure to decide is an ask, never a silent allow"): Claude Code treats a
+// crashing hook as NON-blocking, so an uncaught exception here would silently
+// disable every rule below. Unreadable stdin and any thrown error therefore
+// emit permissionDecision "ask" — the human decides, the call never sails
+// through unexamined.
 import { readFileSync, existsSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 
 const READ_ONLY = new Set([
@@ -10,7 +18,11 @@ const READ_ONLY = new Set([
   'orchestra:judge', 'orchestra:synthesist',
 ])
 const FILE_TOOLS = new Set(['Write', 'Edit', 'NotebookEdit'])
-const GIT_WRITE = new Set(['commit', 'push', 'merge', 'pull']) // pull = fetch+merge
+// pull = fetch+merge. commit-tree/update-ref/fast-import are the plumbing
+// behind `git commit`: `git update-ref HEAD $(git commit-tree ...)` lands a
+// commit without ever saying "commit", so the porcelain-only set was a bypass.
+// symbolic-ref is handled separately (its one-arg form is a read).
+const GIT_WRITE = new Set(['commit', 'push', 'merge', 'pull', 'commit-tree', 'update-ref', 'fast-import'])
 const GIT_MUTATING = new Set([
   'add', 'apply', 'checkout', 'restore', 'stash', 'clean', 'reset',
   'rm', 'mv', 'cherry-pick', 'revert', 'rebase', 'am', 'worktree', 'switch',
@@ -26,6 +38,17 @@ const MUTATING_HEADS = new Set([
   'chmod', 'chown', 'ln', 'rsync', 'install',
 ])
 
+function ask(reason) {
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'ask',
+      permissionDecisionReason: `orchestra write-safety could not decide (${reason}) — asking instead of allowing (fail-closed).`,
+    },
+  }))
+  process.exit(0)
+}
+
 function deny(reason) {
   process.stdout.write(JSON.stringify({
     hookSpecificOutput: {
@@ -37,9 +60,50 @@ function deny(reason) {
   process.exit(0)
 }
 
-// Walk up from cwd for .orchestra/config.json; absent/unreadable = enforce.
+// Is the opt-out ({"enforcement":{"blockGitWrites":false}}) in force?
+// Rules come from the COMMITTED config, not the working tree (itervox referee:
+// "rules come from the base ref"): a coder owns its worktree, so a
+// working-tree .orchestra/config.json is agent-writable and cannot be allowed
+// to switch its own guard off. Inside a git repo we read HEAD's copy via
+// `git show`; any failure there (no HEAD, file not committed, git missing or
+// slow, unparseable JSON) → enforce. Only outside any git repo (no .git at or
+// above cwd) do we fall back to the legacy working-tree walk. Any error at
+// all → enforce.
 function blockGitWritesEnabled(cwd) {
-  let dir = cwd || process.cwd()
+  try {
+    const start = cwd || process.cwd()
+    if (insideGitRepo(start)) {
+      let committed
+      try {
+        committed = execFileSync('git', ['-C', start, 'show', 'HEAD:.orchestra/config.json'], {
+          encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'],
+        })
+      } catch { return true } // not committed / no HEAD / git unavailable → enforce
+      return JSON.parse(committed)?.enforcement?.blockGitWrites !== false
+    }
+    return workingTreeWalkEnabled(start)
+  } catch { return true }
+}
+
+// A .git entry (dir, or the gitfile of a linked worktree) at or above cwd.
+// Checked on the filesystem rather than via `git rev-parse` so a broken or
+// unreachable git cannot masquerade as "not a repo" and reopen the
+// working-tree path.
+function insideGitRepo(start) {
+  let dir = start
+  for (let i = 0; i < 64; i++) {
+    if (existsSync(join(dir, '.git'))) return true
+    const parent = dirname(dir)
+    if (parent === dir) return false
+    dir = parent
+  }
+  return true // implausibly deep → assume repo (committed-config path, fail-closed)
+}
+
+// Legacy (non-git) path: walk up from cwd for .orchestra/config.json;
+// absent/unreadable = enforce.
+function workingTreeWalkEnabled(start) {
+  let dir = start
   for (let i = 0; i < 64; i++) {
     const p = join(dir, '.orchestra', 'config.json')
     if (existsSync(p)) {
@@ -153,11 +217,31 @@ function gitSubcommand(segment) {
   let i = 1
   while (i < tokens.length) {
     const t = tokens[i]
-    if (t === '-C' || t === '-c') { i += 2; continue }
+    // Global options that take a SEPARATE argument — skipping only the flag
+    // would read its argument as the subcommand (`git --git-dir /x commit`
+    // parsed as subcommand "/x" was a bypass).
+    if (t === '-C' || t === '-c' || GIT_ARG_OPTS.has(t)) { i += 2; continue }
     if (t.startsWith('-')) { i++; continue }
     return t
   }
   return null
+}
+const GIT_ARG_OPTS = new Set(['--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--exec-path'])
+
+// `git symbolic-ref HEAD` reads; `git symbolic-ref HEAD refs/heads/x` and
+// `-d/--delete` write a ref. Deny only the write forms so recon stays usable.
+function isSymbolicRefWrite(segment) {
+  if (gitSubcommand(segment) !== 'symbolic-ref') return false
+  const tokens = tokensAfterEnvAssignments(segment)
+  const after = tokens.slice(tokens.indexOf('symbolic-ref') + 1)
+  if (after.some((t) => t === '-d' || t === '--delete')) return true
+  // -m takes an argument (reflog message); skip it so it isn't counted as a ref.
+  const positional = []
+  for (let i = 0; i < after.length; i++) {
+    if (after[i] === '-m') { i++; continue }
+    if (!after[i].startsWith('-')) positional.push(after[i])
+  }
+  return positional.length >= 2
 }
 
 const headCommand = (segment) => tokensAfterEnvAssignments(segment)[0] ?? null
@@ -165,13 +249,21 @@ const headCommand = (segment) => tokensAfterEnvAssignments(segment)[0] ?? null
 // `gh pr merge` lands a PR — the same contract violation as `git merge`. Only
 // the merge subcommand is denied: view/list/diff/checks are read-only and
 // `gh pr create` merely proposes (the human still lands it), so every other
-// gh subcommand stays allowed. Flags between/after the words are skipped, but
-// a flag ARGUMENT (e.g. `gh --repo foo pr merge`) defeats this naive filter —
-// acceptable for a string-naive, fail-closed-where-cheap parser.
+// gh subcommand stays allowed. Flags between/after the words are skipped, and
+// so are the ARGUMENTS of the repo-selecting flags (`-R o/r`, `--repo o/r`) —
+// otherwise `gh -R o/r pr merge` reads "o/r" as the first word and slips past.
+// `--repo=o/r` / `-Ro/r` are single tokens and already skipped as flags.
+const GH_ARG_FLAGS = new Set(['-R', '--repo', '--hostname'])
 function isGhPrMerge(segment) {
   const tokens = tokensAfterEnvAssignments(segment)
   if (tokens[0] !== 'gh') return false
-  const words = tokens.slice(1).filter((t) => !t.startsWith('-'))
+  const words = []
+  for (let i = 1; i < tokens.length; i++) {
+    const t = tokens[i]
+    if (GH_ARG_FLAGS.has(t)) { i++; continue }
+    if (t.startsWith('-')) continue
+    words.push(t)
+  }
   return words[0] === 'pr' && words[1] === 'merge'
 }
 
@@ -191,98 +283,124 @@ function hasFileRedirect(command) {
   return />/.test(s)
 }
 
-let input
-try { input = JSON.parse(readFileSync(0, 'utf8')) } catch { process.exit(0) }
+// Agent-protected paths under .orchestra/: lessons files (Rule 3 — only the
+// orchestrator appends, post-approval) and top-level .orchestra/*.json policy
+// files (Rule 4 — config.json holds enforcement.blockGitWrites and gate
+// settings; an agent writing it could switch its own guard off; policy lives
+// in the human lane, as in itervox's referee). Deliberately NOT
+// .orchestra/runs/** — reports and subtask results there are legitimate agent
+// output; `[^\\/]` keeps the match to files directly under .orchestra/.
+const PROTECTED_FILE_RE = /\.orchestra[\\/]+(?:lessons[^\\/]*\.md|[^\\/]+\.json)$/
+const PROTECTED_RE = /\.orchestra[\\/]+(?:lessons[^\\/\s'"]*\.md|[^\\/\s'"]+\.json)/
+const PROTECTED_WRITE_HEADS = new Set(['tee', 'cp', 'mv', 'dd', 'install', 'rsync', 'ln', 'truncate'])
+// A redirect whose TARGET is a protected file — `> f`, `>> f`, `2> f`, with an
+// optional quote and an optional leading path (`>> /repo/.orchestra/lessons.md`
+// — the old pattern required the target to START with `.orchestra`, so an
+// absolute path was a bypass for writer tiers). Anchored on the redirect so a
+// protected path merely quoted in content (a report citing
+// `.orchestra/lessons.md` while redirecting to runs/report.md) is not a write.
+const REDIRECT_TO_PROTECTED = /[0-9&]*>>?\s*['"]?(?:[^\s'";|&<>]*[\\/])?\.orchestra[\\/]+(?:lessons[^\\/\s'"]*\.md|[^\\/\s'"]+\.json)/
+const protectedReason = (agentType, what) =>
+  `orchestra write-safety: ${agentType} may not modify ${what} — lessons and .orchestra/*.json policy files change only through the human (main session); an agent must never edit its own guardrails.`
 
-const agentType = typeof input?.agent_type === 'string' ? input.agent_type : ''
-if (!agentType.startsWith('orchestra:')) process.exit(0)
+function main() {
+  let input
+  // Unreadable/unparseable stdin: we cannot even tell whose call this is, so we
+  // cannot decide — ask (previously exit(0) = allow-everything).
+  try { input = JSON.parse(readFileSync(0, 'utf8')) } catch (e) { ask(`unreadable hook input: ${e?.message ?? e}`) }
 
-const tool = input.tool_name ?? ''
-const toolInput = input.tool_input ?? {}
+  const agentType = typeof input?.agent_type === 'string' ? input.agent_type : ''
+  if (!agentType.startsWith('orchestra:')) process.exit(0)
 
-if (FILE_TOOLS.has(tool)) {
-  const target = String(toolInput.file_path ?? toolInput.notebook_path ?? '')
-  // Rule 3 — lessons integrity: only the orchestrator appends, post-approval.
-  if (/\.orchestra[\\/]+lessons[^\\/]*\.md$/.test(target)) {
-    deny(`orchestra write-safety: ${agentType} may not modify ${target} — lessons change only through the human-approval flow in the main session.`)
+  const tool = input.tool_name ?? ''
+  const toolInput = input.tool_input ?? {}
+
+  if (FILE_TOOLS.has(tool)) {
+    const target = String(toolInput.file_path ?? toolInput.notebook_path ?? '')
+    // Rules 3 + 4 — lessons and policy-file integrity for ANY orchestra agent.
+    if (PROTECTED_FILE_RE.test(target)) deny(protectedReason(agentType, target))
+    // Rule 2a — read-only tiers never edit files.
+    if (READ_ONLY.has(agentType)) {
+      deny(`orchestra write-safety: ${agentType} is a read-only tier and may not use ${tool}. Report proposed changes in your output instead.`)
+    }
+    process.exit(0)
   }
-  // Rule 2a — read-only tiers never edit files.
+
+  if (tool !== 'Bash') process.exit(0)
+  const command = String(toolInput.command ?? '')
+  const { segs, nested } = allSegments(command)
+
+  // Rules 3 + 4 (Bash) — protected-file integrity for ANY orchestra agent. The
+  // FILE_TOOLS branch above covers Write/Edit/NotebookEdit; this closes the
+  // shell route (`echo x >> .orchestra/lessons.md`, tee/cp/mv/dd heads,
+  // sed/perl -i). Fail-closed within a segment: a writing head plus any
+  // unquoted protected path in that segment denies, even if the path is the
+  // copy SOURCE (`cp .orchestra/config.json /tmp`) — cheap false positive,
+  // reads via cat/grep stay allowed.
+  for (const seg of segs) {
+    const head = headCommand(seg)
+    // A mutating head acting on an UNQUOTED protected path argument;
+    // quote-stripped so a quoted mention isn't a target.
+    const headWritesProtected = PROTECTED_RE.test(stripQuoted(seg)) && (
+      (head !== null && PROTECTED_WRITE_HEADS.has(head))
+      || ((head === 'sed' || head === 'perl') && /(^|\s)(-\w*i\w*|--in-place)\b/.test(seg))
+    )
+    if (REDIRECT_TO_PROTECTED.test(seg) || headWritesProtected) {
+      deny(protectedReason(agentType, 'a lessons or .orchestra/*.json policy file via Bash'))
+    }
+  }
+
+  // Rule 1 — never commit/push/merge/pull (incl. the plumbing that does the
+  // same), and never `gh pr merge` (config-gated via the COMMITTED config,
+  // default enforce).
+  const optOut = '(Repo opt-out, read from the committed HEAD copy only: .orchestra/config.json {"enforcement":{"blockGitWrites":false}}.)'
+  for (const seg of segs) {
+    const sub = gitSubcommand(seg)
+    const symWrite = isSymbolicRefWrite(seg)
+    if ((sub && GIT_WRITE.has(sub)) || symWrite) {
+      if (blockGitWritesEnabled(input.cwd)) {
+        deny(`orchestra write-safety: ${agentType} may not run "git ${sub}" — orchestra never commits, pushes, or merges; the human lands every change. ${optOut}`)
+      }
+    }
+    if (isGhPrMerge(seg) && blockGitWritesEnabled(input.cwd)) {
+      deny(`orchestra write-safety: ${agentType} may not run "gh pr merge" — orchestra never commits, pushes, or merges; the human lands every change. ${optOut}`)
+    }
+  }
+
+  // Rule 2b — read-only tiers: bash write-syntax deny-list (heuristic, fail-closed).
   if (READ_ONLY.has(agentType)) {
-    deny(`orchestra write-safety: ${agentType} is a read-only tier and may not use ${tool}. Report proposed changes in your output instead.`)
+    // Check the top-level command AND every wrapper body pulled out by
+    // extractNested (e.g. `sh -c "sort data > out.txt"` — stripQuoted would
+    // blank out a quoted redirect at the top level, so the extracted body,
+    // which no longer has its wrapping quotes, must be checked too).
+    if (hasFileRedirect(command) || nested.some((n) => hasFileRedirect(n))) {
+      deny(`orchestra write-safety: ${agentType} is read-only — file redirection writes files. Pipe output or use /dev/null instead.`)
+    }
+    for (const seg of segs) {
+      const head = headCommand(seg)
+      if (head && MUTATING_HEADS.has(head)) {
+        deny(`orchestra write-safety: ${agentType} is read-only — "${head}" mutates the filesystem.`)
+      }
+      if ((head === 'sed' || head === 'perl') && /(^|\s)(-\w*i\w*|--in-place)\b/.test(seg)) {
+        deny(`orchestra write-safety: ${agentType} is read-only — in-place editing (${head} -i) mutates files.`)
+      }
+      const sub = gitSubcommand(seg)
+      // Rule 2b is unconditional (unlike Rule 1's config-gated opt-out), so it
+      // must also cover Rule 1's write subcommands — a read-only tier can
+      // never git-write, regardless of blockGitWrites.
+      if ((sub && (GIT_WRITE.has(sub) || GIT_MUTATING.has(sub))) || isSymbolicRefWrite(seg)) {
+        deny(`orchestra write-safety: ${agentType} is read-only — "git ${sub}" mutates the repository.`)
+      }
+    }
   }
   process.exit(0)
 }
 
-if (tool !== 'Bash') process.exit(0)
-const command = String(toolInput.command ?? '')
-const { segs, nested } = allSegments(command)
-
-// Rule 3 (Bash) — lessons integrity for ANY orchestra agent. The FILE_TOOLS
-// branch above covers Write/Edit/NotebookEdit; this closes the shell route
-// (`echo x >> .orchestra/lessons.md`, tee/cp/mv/dd heads, sed/perl -i).
-// Deliberately targeted to lessons paths only — .orchestra/runs/** writes
-// (reports, subtask results) are legitimate agent output and stay allowed.
-// Fail-closed within a segment: any redirect in a segment that names a
-// lessons path denies, even if the redirect target might be elsewhere.
-const LESSONS_RE = /\.orchestra[\\/]+lessons[^\\/]*\.md/
-const LESSONS_WRITE_HEADS = new Set(['tee', 'cp', 'mv', 'dd'])
-// A redirect whose TARGET is a lessons file — `> lessons`, `>> lessons`,
-// `2> lessons`, or with a quoted target `>> "…lessons.md"`. Anchored on the
-// redirect so a lessons path merely quoted in content (e.g. a report that
-// cites `.orchestra/lessons.md` while redirecting to runs/report.md) is not
-// mistaken for a write to it. Quoting the redirect target does not evade.
-const REDIRECT_TO_LESSONS = /[0-9&]*>>?\s*['"]?\.orchestra[\\/]+lessons[^\\/\s'"]*\.md/
-for (const seg of segs) {
-  const head = headCommand(seg)
-  // A mutating head acting on an UNQUOTED lessons path argument (tee/cp/mv/dd,
-  // or in-place sed/perl); quote-stripped so a quoted mention isn't a target.
-  const headWritesLessons = LESSONS_RE.test(stripQuoted(seg)) && (
-    (head !== null && LESSONS_WRITE_HEADS.has(head))
-    || ((head === 'sed' || head === 'perl') && /(^|\s)(-\w*i\w*|--in-place)\b/.test(seg))
-  )
-  if (REDIRECT_TO_LESSONS.test(seg) || headWritesLessons) {
-    deny(`orchestra write-safety: ${agentType} may not write to a lessons file via Bash — lessons change only through the human-approval flow in the main session.`)
-  }
+// Any uncaught error anywhere above → ask, never a crash (which Claude Code
+// would treat as non-blocking, i.e. allow). process.exit() inside main does
+// not throw, so deny/allow exits are unaffected.
+try {
+  main()
+} catch (e) {
+  ask(`internal error: ${e?.message ?? e}`)
 }
-
-// Rule 1 — never commit/push/merge/pull, and never `gh pr merge`
-// (config-gated, default enforce).
-for (const seg of segs) {
-  const sub = gitSubcommand(seg)
-  if (sub && GIT_WRITE.has(sub)) {
-    if (blockGitWritesEnabled(input.cwd)) {
-      deny(`orchestra write-safety: ${agentType} may not run "git ${sub}" — orchestra never commits, pushes, or merges; the human lands every change. (Repo opt-out: .orchestra/config.json {"enforcement":{"blockGitWrites":false}}.)`)
-    }
-  }
-  if (isGhPrMerge(seg) && blockGitWritesEnabled(input.cwd)) {
-    deny(`orchestra write-safety: ${agentType} may not run "gh pr merge" — orchestra never commits, pushes, or merges; the human lands every change. (Repo opt-out: .orchestra/config.json {"enforcement":{"blockGitWrites":false}}.)`)
-  }
-}
-
-// Rule 2b — read-only tiers: bash write-syntax deny-list (heuristic, fail-closed).
-if (READ_ONLY.has(agentType)) {
-  // Check the top-level command AND every wrapper body pulled out by
-  // extractNested (e.g. `sh -c "sort data > out.txt"` — stripQuoted would
-  // blank out a quoted redirect at the top level, so the extracted body,
-  // which no longer has its wrapping quotes, must be checked too).
-  if (hasFileRedirect(command) || nested.some((n) => hasFileRedirect(n))) {
-    deny(`orchestra write-safety: ${agentType} is read-only — file redirection writes files. Pipe output or use /dev/null instead.`)
-  }
-  for (const seg of segs) {
-    const head = headCommand(seg)
-    if (head && MUTATING_HEADS.has(head)) {
-      deny(`orchestra write-safety: ${agentType} is read-only — "${head}" mutates the filesystem.`)
-    }
-    if ((head === 'sed' || head === 'perl') && /(^|\s)(-\w*i\w*|--in-place)\b/.test(seg)) {
-      deny(`orchestra write-safety: ${agentType} is read-only — in-place editing (${head} -i) mutates files.`)
-    }
-    const sub = gitSubcommand(seg)
-    // Rule 2b is unconditional (unlike Rule 1's config-gated opt-out), so it
-    // must also cover Rule 1's three write subcommands (commit/push/merge) —
-    // a read-only tier can never git-write, regardless of blockGitWrites.
-    if (sub && (GIT_WRITE.has(sub) || GIT_MUTATING.has(sub))) {
-      deny(`orchestra write-safety: ${agentType} is read-only — "git ${sub}" mutates the repository.`)
-    }
-  }
-}
-process.exit(0)

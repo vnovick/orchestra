@@ -23,7 +23,7 @@ if (typeof args === 'string') {
 const scope = input.scope ?? 'the entire repository'
 const LENSES = Array.isArray(input.lenses) && input.lenses.length
   ? input.lenses
-  : ['correctness', 'security', 'silent-failures', 'resource-leaks', 'duplication']
+  : ['correctness', 'security', 'silent-failures', 'resource-leaks', 'test-integrity', 'duplication']
 const maxRounds = input.maxRounds ?? 4
 const VERIFY_CAP = input.verifyCap ?? 30
 // runId is REQUIRED — the engine cannot generate entropy (deterministic
@@ -62,9 +62,39 @@ const VERDICT_SCHEMA = {
 const seen = new Set()
 const confirmed = [], suspected = [], refutedTrail = []
 const keyOf = (f) => `${f.file}|${f.title}`
+// False-positive doctrine (ported from itervox's bug-hunt): repo-specific
+// "this has produced a confident, wrong finding before" rules, injected into
+// EVERY finder AND every refuter. The conduct skill feeds approved `refuted:`
+// lessons here, so a disproven claim is never re-litigated by the next hunt.
+const falsePositives = Array.isArray(input.falsePositives)
+  ? input.falsePositives.filter((x) => typeof x === 'string' && x.trim() !== '')
+  : []
+const doctrineLine = falsePositives.length
+  ? `\nBefore reporting, rule these out — each has produced a wrong finding in this repo before:\n- ${falsePositives.join('\n- ')}`
+  : ''
+// test-integrity is a lens about the gate itself (F3: a gate that can never
+// fail is not a gate) — spell out what it means so finders don't read it as
+// "missing tests".
+const LENS_HINTS = {
+  'test-integrity': 'tests that cannot fail: assertions on values the test just constructed; fixtures whose zero values make the assertion true by accident; a test whose name claims a path its fixtures never traverse; skipped or empty bodies; assertions that a symbol exists rather than that it works',
+}
+const lensText = (lens) => LENS_HINTS[lens] ? `${lens} defects (${LENS_HINTS[lens]})` : `${lens} defects`
 const seedLine = seeds.length ? `\nDeterministic seed output (recon, not evidence): ${seeds.join(', ')}` : ''
 
 let dry = 0, rounds = 0, exhaustive = false, verifyIdx = 0
+// Every lens that died or returned a malformed payload, per round. A dead lens
+// searched nothing, so "it found nothing new" is not evidence of dryness.
+const failedLenses = []
+const wellFormedFinding = (f) => f !== null && typeof f === 'object' && typeof f.file === 'string' && typeof f.title === 'string'
+// Why a lens result is unusable, or null if it is a well-formed result.
+// Only runs that actually ran count toward the verdict; a crashed run is not
+// a clean run.
+function lensFailure(r) {
+  if (r === null || r === undefined) return 'finder died'
+  if (typeof r !== 'object' || !Array.isArray(r.findings)) return 'malformed result (no findings array)'
+  if (!r.findings.every(wellFormedFinding)) return 'malformed finding(s) (missing string file/title)'
+  return null
+}
 
 while (dry < 2 && rounds < maxRounds) {
   if (budget.total !== null && budget.remaining() < BUDGET_FLOOR) break
@@ -72,13 +102,19 @@ while (dry < 2 && rounds < maxRounds) {
   phase('Hunt')
   const huntResults = await parallel(LENSES.map((lens) => () =>
     agent(
-      `Hunt for ${lens} defects in ${scope}. Every finding needs file (+line if possible) and concrete evidence.${seedLine}\n` +
+      `Hunt for ${lensText(lens)} in ${scope}. Every finding needs file (+line if possible) and concrete evidence.${seedLine}${doctrineLine}\n` +
       `Already known (do NOT re-report): ${[...seen].join('; ') || 'none yet'}`,
       // KEEP IN SYNC — see routing-doctrine skill
       { agentType: 'orchestra:analyst', effort: 'medium', schema: FINDINGS_SCHEMA, label: `find:${lens}`, phase: 'Hunt' }
     )
   ))
-  if (huntResults.every((r) => r === null)) break // every finder died — coverage unknown, fail closed (not exhaustive)
+  const roundFailures = []
+  huntResults.forEach((r, i) => {
+    const why = lensFailure(r)
+    if (why) roundFailures.push({ round: rounds, lens: LENSES[i], reason: why })
+  })
+  failedLenses.push(...roundFailures)
+  if (huntResults.every((r) => r === null)) { dry = 0; break } // every finder died — coverage unknown, fail closed (not exhaustive)
   // Fail-closed on malformed finder payloads (loose runtime, schema skipped):
   // a non-object result or one without a findings array would crash flatMap,
   // and a finding without a string file AND title would key as
@@ -87,15 +123,23 @@ while (dry < 2 && rounds < maxRounds) {
   const found = huntResults
     .filter((r) => r !== null && typeof r === 'object' && Array.isArray(r.findings))
     .flatMap((r) => r.findings)
-    .filter((f) => f !== null && typeof f === 'object' && typeof f.file === 'string' && typeof f.title === 'string')
+    .filter(wellFormedFinding)
 
   const fresh = []
   for (const f of found) {
     const k = keyOf(f)
     if (!seen.has(k)) { seen.add(k); fresh.push(f) }
   }
-  if (fresh.length === 0) { dry++; continue }
-  dry = 0
+  // A round is DRY only if every lens returned a well-formed result and none
+  // found anything new. Any dead/malformed lens makes the round "unknown": it
+  // neither counts as dry nor survives as part of a dry streak (dry resets),
+  // so exhaustive requires two consecutive rounds where EVERY lens actually ran.
+  if (roundFailures.length > 0) {
+    log(`round ${rounds}: lens(es) failed — ${roundFailures.map((f) => `${f.lens}: ${f.reason}`).join('; ')} — round is unknown, not dry`)
+    dry = 0
+  } else if (fresh.length === 0) dry++
+  else dry = 0
+  if (fresh.length === 0) continue
 
   const toVerify = fresh.slice(0, VERIFY_CAP)
   for (const f of fresh.slice(VERIFY_CAP)) {
@@ -108,12 +152,12 @@ while (dry < 2 && rounds < maxRounds) {
     const n = ++verifyIdx
     const votes = await parallel([
       () => agent(
-        `Try to prove this finding is a FALSE POSITIVE. Default to refuted=true when uncertain.\n${JSON.stringify(f)}`,
+        `Try to prove this finding is a FALSE POSITIVE. Default to refuted=true when uncertain.${doctrineLine}\n${JSON.stringify(f)}`,
         // KEEP IN SYNC — see routing-doctrine skill
         { agentType: 'orchestra:judge', effort: 'high', schema: VERDICT_SCHEMA, label: `refute:${n}`, phase: 'Verify' }
       ),
       () => agent(
-        `Try to REPRODUCE this finding from its evidence (run commands, read the cited lines). refuted=true if it does not reproduce.\n${JSON.stringify(f)}`,
+        `Try to REPRODUCE this finding from its evidence (run commands, read the cited lines). refuted=true if it does not reproduce.${doctrineLine}\n${JSON.stringify(f)}`,
         { agentType: 'orchestra:judge', effort: 'high', schema: VERDICT_SCHEMA, label: `repro:${n}`, phase: 'Verify' }
       ),
     ])
@@ -127,4 +171,4 @@ while (dry < 2 && rounds < maxRounds) {
   }))
 }
 exhaustive = dry >= 2
-return { runId, confirmed, suspected, refutedTrail, rounds, exhaustive }
+return { runId, confirmed, suspected, refutedTrail, rounds, exhaustive, coverage: { failedLenses } }

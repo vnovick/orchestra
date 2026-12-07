@@ -3,6 +3,26 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+Verification lessons ported from [itervox](https://github.com/vnovick/itervox) — the autonomous-daemon implementation of the same Orchestrated Coding spec — into the in-session plugin.
+
+### Added
+- `review-pr` skill: independent, read-only, fail-closed PR review. Lanes by the most sensitive file touched (auto / second-opinion / human, never by name heuristics), a "check the checks" pass that blocks PRs changing *how* CI checks, blast-radius enumeration with a breaking-change stop, new tests required to fail on the merge base, any-block quorum, and a tamper check (HEAD, porcelain status, remote head) on the reviewer's own starting point. Routed from `conduct` for review-shaped requests.
+- `goal-loop` skill: adversarial rounds with a grounded Round 0, stable gap labels, an inline falsification trail, completeness proofs for countable units, and termination only after a fully dry round (ported from itervox's `goal-loop-round`).
+- bug-hunt engine: `test-integrity` default lens (tests that cannot fail) and a `falsePositives` arg injected into every finder and every refuter; `conduct` fills it from approved `refuted:` lessons so disproven claims are ruled out before they cost a verifier.
+
+### Fail-closed
+An audit found six places where Orchestra failed open; each now fails closed.
+- Write-safety hook: unreadable stdin or any internal error emits `permissionDecision: "ask"` instead of exiting silently (a crashing hook is non-blocking in Claude Code). Also closes bypasses: git plumbing (`commit-tree`, `update-ref`, `fast-import`, write-form `symbolic-ref`), separate-argument git globals (`git --git-dir x commit`), `gh -R o/r pr merge` / `gh pr --repo o/r merge`, and absolute-path redirects into lessons files. Pattern: itervox `hook_cmd.go` — "a failure to decide is an ask".
+- Gate evidence is exit codes: new `scripts/run-gates.mjs` runs each gate and prints `{gates:[{command, exitCode, tail}]}` (a gate that cannot run is `exitCode: null`); implementation verdicts must carry `gateResults`, and the conductor confirms only when every configured gate reports exit 0. Any non-zero exit refutes; missing, null, or empty evidence is `unverified` ("nothing to check is inconclusive, not a pass"). Pattern: itervox `referee run/verify` (exit codes decide, any error blocks).
+- bug-hunt: a dead or malformed lens makes its round "unknown" — it neither counts as dry nor survives in a dry streak, so `exhaustive: true` requires two consecutive rounds in which every lens actually ran; failures are surfaced as `coverage.failedLenses`.
+- conductor handoffs: a dependent subtask's prompt now opens with a "Prior subtask handoffs" block — each prerequisite's id, status and output (capped at 4000 chars, with a truncation note); waived prerequisites are labeled UNVERIFIED. Pattern: Itervox "Prior Agent Handoffs".
+- Agents cannot edit their own guardrails: any orchestra agent writing `.orchestra/*.json` (config, not `runs/**`) is denied via file tools and Bash, and `enforcement.blockGitWrites` is read from the committed `HEAD:.orchestra/config.json` (any error → enforce; working-tree walk only outside git). Pattern: itervox referee — "rules come from the base ref", policy in the human lane. **Behavior change:** the opt-out now has to be committed; with `.orchestra/` gitignored, use `git add -f .orchestra/config.json`.
+
+### Changed
+- `verify-before-done` (and its Cursor copy): two questions / two kinds of evidence, "a test is evidence only if it can fail" (revert → red → restore → green), evidence bound to the tree rather than a ref name, the classic false-"done" refusal list, and escalation to a read-only fresh-context verifier whose verdict counts as a block if it touched the tree.
+
 ## [0.0.1] - 2026-07-13
 
 Initial public release. orchestra turns Fable-class model orchestration into explicit,

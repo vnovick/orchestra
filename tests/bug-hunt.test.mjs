@@ -171,3 +171,110 @@ describe('bug-hunt: rounds, dedup, caps', () => {
     expect(result.refutedTrail).toHaveLength(0)
   })
 })
+
+describe('bug-hunt: dead or malformed lenses never make a dry round (ranOk)', () => {
+  it('one lens dead every round → never exhaustive, and the failed lens is surfaced', async () => {
+    const { result } = await runWorkflow(ENGINE, {
+      args: { runId: 'r', lenses: ['ok', 'dead'], maxRounds: 5 },
+      agentStub: (p, o) => {
+        const l = o.label ?? ''
+        if (l === 'find:ok') return { findings: [] }   // healthy lens, finds nothing
+        if (l === 'find:dead') return null            // crashed lens
+        return { refuted: false, reason: 'ok' }
+      },
+    })
+    expect(result.exhaustive).toBe(false)
+    expect(result.rounds).toBe(5)                     // never went dry → ran to the cap
+    expect(result.coverage.failedLenses).toHaveLength(5)
+    expect(result.coverage.failedLenses[0]).toMatchObject({ round: 1, lens: 'dead', reason: expect.stringMatching(/died/) })
+  })
+  it('a malformed lens payload (or a malformed finding inside it) makes the round unknown, not dry', async () => {
+    const { result } = await runWorkflow(ENGINE, {
+      args: { runId: 'r', lenses: ['ok', 'junk', 'half'], maxRounds: 3 },
+      agentStub: (p, o) => {
+        const l = o.label ?? ''
+        if (l === 'find:ok') return { findings: [] }
+        if (l === 'find:junk') return { nope: true }
+        if (l === 'find:half') return { findings: [{ summary: 'no file or title' }] }
+        return { refuted: false, reason: 'ok' }
+      },
+    })
+    expect(result.exhaustive).toBe(false)
+    const lenses = new Set(result.coverage.failedLenses.map((f) => f.lens))
+    expect([...lenses].sort()).toEqual(['half', 'junk'])
+  })
+  it('an unknown round breaks a dry streak: exhaustive needs two consecutive all-lenses-ran dry rounds', async () => {
+    let round = 0
+    const { result } = await runWorkflow(ENGINE, {
+      args: { runId: 'r', lenses: ['a'], maxRounds: 10 },
+      agentStub: (p, o) => {
+        const l = o.label ?? ''
+        if (l === 'find:a') { round++; return round === 2 ? null : { findings: [] } } // dry, DEAD, dry, dry
+        return { refuted: false, reason: 'ok' }
+      },
+    })
+    // All lenses dead in round 2 → the engine stops there (coverage unknown), not exhaustive.
+    expect(result.exhaustive).toBe(false)
+    expect(result.rounds).toBe(2)
+    expect(result.coverage.failedLenses).toEqual([{ round: 2, lens: 'a', reason: 'finder died' }])
+  })
+  it('healthy run reports an empty failedLenses list', async () => {
+    const { result } = await runWorkflow(ENGINE, {
+      args: { runId: 'r', lenses: ['a', 'b'], maxRounds: 5 },
+      agentStub: (p, o) => (o.label?.startsWith('find:') ? { findings: [] } : { refuted: false, reason: 'ok' }),
+    })
+    expect(result.exhaustive).toBe(true)
+    expect(result.coverage.failedLenses).toEqual([])
+  })
+  it('a partial-failure round in the middle resets the dry streak', async () => {
+    let round = 0
+    const { result } = await runWorkflow(ENGINE, {
+      args: { runId: 'r', lenses: ['a', 'b'], maxRounds: 10 },
+      agentStub: (p, o) => {
+        const l = o.label ?? ''
+        if (l === 'find:a') round++
+        if (l === 'find:b' && round === 2) return null       // b dies in round 2 only
+        if (l.startsWith('find:')) return { findings: [] }
+        return { refuted: false, reason: 'ok' }
+      },
+    })
+    // dry(1), unknown(2) resets, dry(3), dry(4) → exhaustive after 4 rounds, not 2.
+    expect(result.exhaustive).toBe(true)
+    expect(result.rounds).toBe(4)
+    expect(result.coverage.failedLenses).toEqual([{ round: 2, lens: 'b', reason: 'finder died' }])
+  })
+})
+
+describe('bug-hunt: false-positive doctrine + test-integrity lens (ported from itervox)', () => {
+  it('falsePositives reach every finder AND every refuter/reproducer prompt', async () => {
+    const { calls } = await runWorkflow(ENGINE, {
+      args: { runId: 'r', lenses: ['correctness'], maxRounds: 1, falsePositives: ['RACE claims: grep every write site first', ''] },
+      agentStub: (p, o) => {
+        const l = o.label ?? ''
+        if (l.startsWith('find:')) return { findings: [finding('bug')] }
+        return { refuted: false, reason: 'ok' }
+      },
+    })
+    const finders = calls.filter((c) => c.opts.label.startsWith('find:'))
+    const verifiers = calls.filter((c) => /^(refute|repro):/.test(c.opts.label))
+    expect(finders.length).toBeGreaterThan(0)
+    expect(verifiers).toHaveLength(2)
+    for (const c of [...finders, ...verifiers]) expect(c.prompt).toContain('RACE claims: grep every write site first')
+  })
+  it('no doctrine line when falsePositives is absent or malformed', async () => {
+    const { calls } = await runWorkflow(ENGINE, {
+      args: { runId: 'r', lenses: ['correctness'], maxRounds: 1, falsePositives: 'not-an-array' },
+      agentStub: () => ({ findings: [] }),
+    })
+    for (const c of calls) expect(c.prompt).not.toMatch(/rule these out/)
+  })
+  it('test-integrity is a default lens and its prompt says what it means', async () => {
+    const { calls } = await runWorkflow(ENGINE, {
+      args: { runId: 'r', maxRounds: 1 },
+      agentStub: () => ({ findings: [] }),
+    })
+    const ti = calls.find((c) => c.opts.label === 'find:test-integrity')
+    expect(ti).toBeDefined()
+    expect(ti.prompt).toMatch(/tests that cannot fail/)
+  })
+})

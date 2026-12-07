@@ -35,13 +35,15 @@ describe('conductor: placeholder pre-judge gate', () => {
   })
   it('a clean report reaches the judge, whose schema requires the triad', async () => {
     const { result, calls } = await runWorkflow(ENGINE, {
-      args: { task: 't', write: true, runId: 'r' },
-      agentStub: stub('implemented, gates green, quoted below', { refuted: false, reason: 'holds', checks: { truth: 'pass', artifact: 'pass', wiring: 'pass' } }),
+      args: { task: 't', write: true, runId: 'r', gates: ['pnpm test'] },
+      agentStub: stub('implemented, gates green, quoted below', { refuted: false, reason: 'holds', checks: { truth: 'pass', artifact: 'pass', wiring: 'pass' }, gateResults: [{ command: 'pnpm test', exitCode: 0 }] }),
     })
     const judge = calls.find((c) => c.opts.label === 'judge:i1')
     expect(judge).toBeDefined()
     expect(judge.opts.schema.required).toContain('checks')
     expect(judge.opts.schema.properties.checks.required).toEqual(['truth', 'artifact', 'wiring'])
+    expect(judge.opts.schema.required).toContain('gateResults')
+    expect(judge.prompt).toMatch(/run-gates\.mjs 'pnpm test'/)
     expect(judge.prompt).toMatch(/wiring/i)
     expect(result.results.i1.status).toBe('confirmed')
   })
@@ -124,5 +126,56 @@ describe('conductor: analysis-refutation path (VERDICT_SCHEMA, no checks) still 
     })
     expect(result.results.a1.status).toBe('unverified')
     expect(result.results.a1.reason).toMatch(/malformed|schema not enforced/)
+  })
+})
+
+describe('conductor: gate-evidence engine belt (no exit code, no pass)', () => {
+  const PASS = { truth: 'pass', artifact: 'pass', wiring: 'pass' }
+  const gateCase = (gates, gateResults, extra = {}) => runWorkflow(ENGINE, {
+    args: { task: 't', write: true, runId: 'r', gates },
+    agentStub: stub('implemented cleanly', { refuted: false, reason: 'looks fine', checks: PASS, ...(gateResults === undefined ? {} : { gateResults }), ...extra }),
+  })
+  it('every configured gate exit 0 → confirmed', async () => {
+    const { result } = await gateCase(['pnpm test', 'pnpm lint'], [{ command: 'pnpm test', exitCode: 0 }, { command: 'pnpm lint', exitCode: 0 }])
+    expect(result.results.i1.status).toBe('confirmed')
+  })
+  it('a non-zero exit refutes even when the judge says refuted:false with a passing triad', async () => {
+    const { result } = await gateCase(['pnpm test'], [{ command: 'pnpm test', exitCode: 1 }])
+    expect(result.results.i1.status).toBe('refuted')
+    expect(result.results.i1.reason).toMatch(/gate failed.*pnpm test.*exit 1/)
+  })
+  it('a null exit code (gate could not run) is unverified, not confirmed', async () => {
+    const { result } = await gateCase(['pnpm test'], [{ command: 'pnpm test', exitCode: null }])
+    expect(result.results.i1.status).toBe('unverified')
+    expect(result.results.i1.reason).toMatch(/could not run/)
+  })
+  it('a configured gate missing from gateResults is unverified', async () => {
+    const { result } = await gateCase(['pnpm test', 'pnpm typecheck'], [{ command: 'pnpm test', exitCode: 0 }])
+    expect(result.results.i1.status).toBe('unverified')
+    expect(result.results.i1.reason).toMatch(/pnpm typecheck/)
+  })
+  it('zero gates configured and none reported → unverified (nothing to check is inconclusive, not a pass)', async () => {
+    const { result, calls } = await gateCase([], [])
+    expect(result.results.i1.status).toBe('unverified')
+    expect(result.results.i1.reason).toMatch(/no gate evidence.*inconclusive, not a pass/)
+    expect(calls.find((c) => c.opts.label === 'judge:i1').prompt).toMatch(/discover the repo's real gates/)
+  })
+  it('zero gates configured but the judge reports discovered gates that all exit 0 → confirmed', async () => {
+    const { result } = await gateCase([], [{ command: 'npm test', exitCode: 0 }])
+    expect(result.results.i1.status).toBe('confirmed')
+  })
+  it('missing gateResults (loose runtime) is unverified', async () => {
+    const { result } = await gateCase(['pnpm test'], undefined)
+    expect(result.results.i1.status).toBe('unverified')
+    expect(result.results.i1.reason).toMatch(/no gate evidence/)
+  })
+  it('a stringly exit code "0" is not a pass (strict integer comparison)', async () => {
+    const { result } = await gateCase(['pnpm test'], [{ command: 'pnpm test', exitCode: '0' }])
+    expect(result.results.i1.status).toBe('unverified')
+  })
+  it('malformed gate entries are unverified', async () => {
+    const { result } = await gateCase(['pnpm test'], [null, { command: 'pnpm test', exitCode: 0 }])
+    expect(result.results.i1.status).toBe('unverified')
+    expect(result.results.i1.reason).toMatch(/malformed/)
   })
 })

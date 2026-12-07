@@ -107,6 +107,29 @@ describe('conductor: dependency fail-safe (D4)', () => {
     const { result } = await runWorkflow(ENGINE, { args: { task: 't', runId: 'r' }, agentStub: stubFor(plan) })
     for (const id of ['x', 'c1', 'c2']) expect(result.results[id].status).toBe('blocked')
   })
+  it('handoffs: a dependent receives each prerequisite\'s id, status and output', async () => {
+    const plan = [sub('a', 'analysis'), sub('b', 'analysis', { dependsOn: ['a'] })]
+    const { calls } = await runWorkflow(ENGINE, { args: { task: 't', runId: 'r' }, agentStub: stubFor(plan) })
+    const b = calls.find((c) => c.opts.label === 'analysis:b')
+    expect(b.prompt).toMatch(/Prior subtask handoffs/)
+    expect(b.prompt).toMatch(/### a — status: confirmed/)
+    expect(b.prompt).toContain('out:analysis:a')
+    const a = calls.find((c) => c.opts.label === 'analysis:a')
+    expect(a.prompt).not.toMatch(/Prior subtask handoffs/)   // no deps → no block
+  })
+  it('handoffs: waived prerequisites are labeled UNVERIFIED; long outputs are truncated with a note', async () => {
+    const plan = [sub('a', 'analysis', { verify: false }), sub('b', 'analysis', { dependsOn: ['a'] })]
+    const long = 'x'.repeat(5000)
+    const base = stubFor(plan)
+    const { calls } = await runWorkflow(ENGINE, {
+      args: { task: 't', runId: 'r' },
+      agentStub: (p, o, i) => (o.label === 'analysis:a' ? long : base(p, o, i)),
+    })
+    const b = calls.find((c) => c.opts.label === 'analysis:b')
+    expect(b.prompt).toMatch(/### a — status: UNVERIFIED.*NOT as fact/)
+    expect(b.prompt).toMatch(/truncated: 1000 more chars/)
+    expect(b.prompt).not.toContain('x'.repeat(4001))
+  })
   it('runs dependents once their dependency confirms', async () => {
     const plan = [sub('a', 'analysis'), sub('b', 'analysis', { dependsOn: ['a'] })]
     const { result, calls } = await runWorkflow(ENGINE, { args: { task: 't', runId: 'r' }, agentStub: stubFor(plan) })

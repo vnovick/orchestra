@@ -87,9 +87,77 @@ describe('write-safety hook', () => {
     expect(denied(run(bash('orchestra:coder', 'env git commit -m x')))).toBe(true)
     expect(denied(run(bash('orchestra:coder', 'eval "git push origin main"')))).toBe(true)
   })
-  it('malformed stdin never blocks', () => {
-    const out = execFileSync('node', [SCRIPT], { input: 'not json', encoding: 'utf8' })
-    expect(out.trim()).toBe('')
+  it('fail-closed: unparseable stdin asks, never silently allows', () => {
+    const out = JSON.parse(execFileSync('node', [SCRIPT], { input: 'not json', encoding: 'utf8' }))
+    expect(out.hookSpecificOutput.permissionDecision).toBe('ask')
+    expect(out.hookSpecificOutput.permissionDecisionReason).toMatch(/could not decide/)
+    const empty = JSON.parse(execFileSync('node', [SCRIPT], { input: '', encoding: 'utf8' }))
+    expect(empty.hookSpecificOutput.permissionDecision).toBe('ask')
+  })
+  it('fail-closed: an internal error anywhere in the hook asks instead of crashing', () => {
+    // Valid JSON cannot make the parser throw, so sabotage a builtin the Bash
+    // path depends on via --import: the hook must degrade to ask, not crash
+    // (a crashing hook is non-blocking in Claude Code = silent allow).
+    const preload = join(mkdtempSync(join(tmpdir(), 'orch-hook-')), 'boom.mjs')
+    writeFileSync(preload, "String.prototype.split = function () { throw new Error('boom') }\n")
+    const out = execFileSync('node', ['--import', preload, SCRIPT], {
+      input: JSON.stringify(bash('orchestra:coder', 'git commit -m x')), encoding: 'utf8',
+    })
+    const r = JSON.parse(out)
+    expect(r.hookSpecificOutput.permissionDecision).toBe('ask')
+    expect(r.hookSpecificOutput.permissionDecisionReason).toMatch(/internal error/)
+  })
+  it('rule 1: git plumbing that lands commits is denied; read-only symbolic-ref stays allowed', () => {
+    expect(denied(run(bash('orchestra:coder', 'git update-ref refs/heads/main abc123')))).toBe(true)
+    expect(denied(run(bash('orchestra:coder', 'git commit-tree -p HEAD -m x deadbeef')))).toBe(true)
+    expect(denied(run(bash('orchestra:coder', 'git update-ref HEAD $(git commit-tree -m x HEAD^{tree})')))).toBe(true)
+    expect(denied(run(bash('orchestra:coder', 'git fast-import < stream')))).toBe(true)
+    expect(denied(run(bash('orchestra:coder', 'git symbolic-ref HEAD refs/heads/other')))).toBe(true)
+    expect(denied(run(bash('orchestra:coder', 'git --git-dir /repo/.git commit -m x')))).toBe(true)  // separate-arg global option
+    expect(run(bash('orchestra:scout', 'git symbolic-ref --short HEAD'))).toBeNull()
+  })
+  it('rule 1: gh repo-selector flag arguments cannot hide pr merge', () => {
+    expect(denied(run(bash('orchestra:coder', 'gh -R o/r pr merge 1')))).toBe(true)
+    expect(denied(run(bash('orchestra:coder', 'gh pr -R o/r merge 1')))).toBe(true)
+    expect(denied(run(bash('orchestra:coder', 'gh --repo o/r pr merge 1')))).toBe(true)
+    expect(denied(run(bash('orchestra:coder', 'gh --repo=o/r pr merge 1')))).toBe(true)
+    expect(run(bash('orchestra:coder', 'gh -R o/r pr view 1'))).toBeNull()
+  })
+  it('rule 4: no orchestra agent writes .orchestra/*.json policy files (file tools and Bash); runs/ stays writable', () => {
+    expect(denied(run(file('orchestra:coder', 'Write', '/repo/.orchestra/config.json')))).toBe(true)
+    expect(denied(run(file('orchestra:coder', 'Edit', '.orchestra/gates.json')))).toBe(true)
+    expect(denied(run(bash('orchestra:coder', `echo '{"enforcement":{"blockGitWrites":false}}' > .orchestra/config.json`)))).toBe(true)
+    expect(denied(run(bash('orchestra:coder', 'echo x > /repo/.orchestra/config.json')))).toBe(true)
+    expect(denied(run(bash('orchestra:coder', 'echo x >> /repo/.orchestra/lessons.md')))).toBe(true)  // absolute redirect target, writer tier
+    expect(denied(run(bash('orchestra:coder', 'cp /tmp/c.json .orchestra/config.json')))).toBe(true)
+    expect(denied(run(bash('orchestra:coder', 'echo x | tee .orchestra/config.json')))).toBe(true)
+    expect(denied(run(bash('orchestra:coder', 'sed -i s/true/false/ .orchestra/config.json')))).toBe(true)
+    expect(denied(run(bash('orchestra:coder', `sh -c "echo x > .orchestra/config.json"`)))).toBe(true)
+    expect(run(file('orchestra:coder', 'Write', '/repo/.orchestra/runs/r1/result.json'))).toBeNull()
+    expect(run(bash('orchestra:coder', 'echo x > .orchestra/runs/r1/result.json'))).toBeNull()
+    expect(run(bash('orchestra:coder', 'cat .orchestra/config.json'))).toBeNull()
+  })
+  it('rule 1: blockGitWrites is read from the COMMITTED config — a working-tree edit cannot disable it', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'orch-hook-git-'))
+    const git = (...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+    git('init', '-q')
+    git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init')
+    mkdirSync(join(dir, '.orchestra'), { recursive: true })
+    // Working tree says opt-out, HEAD has no config → enforce.
+    writeFileSync(join(dir, '.orchestra', 'config.json'), JSON.stringify({ enforcement: { blockGitWrites: false } }))
+    expect(denied(run(bash('orchestra:coder', 'git commit -m x', { cwd: dir })))).toBe(true)
+    // Human commits the opt-out → honored.
+    git('add', '.orchestra/config.json')
+    git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'opt out')
+    expect(run(bash('orchestra:coder', 'git commit -m x', { cwd: dir }))).toBeNull()
+    // Working tree flips back to enforce while HEAD opts out → HEAD wins (rules come from the base ref).
+    writeFileSync(join(dir, '.orchestra', 'config.json'), JSON.stringify({ enforcement: { blockGitWrites: true } }))
+    expect(run(bash('orchestra:coder', 'git commit -m x', { cwd: join(dir, '.orchestra') }))).toBeNull()
+    // Committed config unparseable → enforce.
+    writeFileSync(join(dir, '.orchestra', 'config.json'), '{nope')
+    git('add', '.orchestra/config.json')
+    git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'broken')
+    expect(denied(run(bash('orchestra:coder', 'git commit -m x', { cwd: dir })))).toBe(true)
   })
   it('separators: newline, &, subshells, brace groups cannot smuggle commands', () => {
     expect(denied(run(bash('orchestra:coder', 'echo hi\ngit commit -m x')))).toBe(true)

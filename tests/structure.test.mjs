@@ -7,7 +7,7 @@ const exists = (p) => access(new URL(`../${p}`, import.meta.url)).then(() => tru
 describe('repo structure', () => {
   it('marketplace manifest points at the plugin dir', async () => {
     const m = JSON.parse(await read('.claude-plugin/marketplace.json'))
-    expect(m.name).toBe('orchestra')
+    expect(m.name).toBe('vnovick')
     expect(m.plugins[0].source).toBe('./plugins/orchestra')
   })
   it('plugin manifest is valid', async () => {
