@@ -1,209 +1,371 @@
 # orchestra
 
-orchestra is a Claude Code plugin that turns Fable's implicit model routing into explicit, enforced doctrine.
-It runs on the same session model as vanilla Fable orchestration — the same conductor — but adds a deterministic routing table, fail-closed verification on engine paths (doctrine-enforced inline), worktree-isolated writes, and a human-approved cross-run learning loop.
-See `docs/fable-comparison.md` for the full capability-by-capability comparison.
+**Model-routing orchestration for Claude Code.** The big model plans and judges; cheaper models do the mechanical work; nothing is reported as done unless an independent judge and your own gates (tests, typecheck, lint) back it up.
 
-*orchestra doesn't compete with Fable's intelligence — it runs on it. It replaces Fable's discretionary orchestration habits with enforced doctrine: same conductor, now with sheet music.* — conforming to the [Orchestrated Coding](https://github.com/vnovick/orchestrated-coding) discipline.
+orchestra runs on the same session model as Fable's built-in orchestration. What it adds is structure that Fable otherwise leaves to judgment:
 
-> **Status:** v0.0.1, pre-1.0. The doctrine, routing table, hooks, and engines are covered by 128 passing tests, but the engines run against a stubbed Workflow harness (see [Development](#development)) — they have not yet been smoke-tested end-to-end against a live Claude Code session. Three guarantees (hook enforcement, worktree isolation, fail-closed verification) each depend on a runtime contract that is verified against docs, not observed; `docs/smoke-test.md` is the checklist that confirms them on first real run. Treat engine-mode output as promising but unverified in the wild until then; `--no-workflows` inline mode has the same doctrine with a simpler, more-tested code path.
+- **A fixed routing table** — every subtask is typed and sent to a pinned model tier.
+- **Fail-closed verification** — a judge that dies, a malformed verdict, or missing gate evidence means `unverified`, never `confirmed`.
+- **Isolated writes** — code changes happen in throwaway git worktrees. orchestra never commits, pushes, or merges; you do.
+- **Human-approved learning** — each run proposes lessons; you approve, edit, or reject each one.
 
-## Install (Claude Code)
+For a side-by-side with plain Fable orchestration, see [`docs/fable-comparison.md`](docs/fable-comparison.md). orchestra follows the [Orchestrated Coding](https://github.com/vnovick/orchestrated-coding) discipline.
+
+> **Status: v0.0.1, pre-1.0.** The engines are tested against a stubbed Workflow runtime (see [Development](#development)), not yet end-to-end in a live Claude Code session. Hook enforcement, worktree isolation, and fail-closed verification each rely on runtime behavior that is documented but not yet observed — [`docs/smoke-test.md`](docs/smoke-test.md) is the checklist that confirms them. Until then, treat engine-mode output as promising but unproven; inline mode (`--no-workflows`) follows the same rules on a simpler code path.
+
+---
+
+## Contents
+
+- [Install](#install)
+- [Quick start](#quick-start)
+- [What's included](#whats-included)
+- [How a run works](#how-a-run-works)
+- [Verification](#verification)
+- [Write safety](#write-safety)
+- [Repo setup and configuration](#repo-setup-and-configuration)
+- [Lessons](#lessons)
+- [Other CLIs](#other-clis)
+- [Conformance](#conformance)
+- [Development](#development)
+- [Troubleshooting](#troubleshooting)
+
+---
+
+## Install
+
+In a Claude Code session:
 
 ```
 /plugin marketplace add vnovick/orchestra
 /plugin install orchestra@vnovick
 ```
 
-The second command is `plugin@marketplace` (the `orchestra` plugin from the `vnovick` marketplace); it installs *and* enables the plugin non-interactively — no manual enable step. Restart or reload your session to pick it up.
-orchestra is a Claude Code plugin — it needs Claude Code for the marketplace install, agents, skills, and commands described below; the OpenCode, Codex, Cursor, Antigravity, and Pi adapters (see "Other CLIs") are the supported path for those other targets.
-Optionally run `/orchestra:init` in your repo to scaffold `.orchestra/` (run history, `lessons.md`) and cache probed seed tools and gate commands to `.orchestra/config.json`.
-`/orchestra:init` offers to add a `.orchestra/` line to your `.gitignore` — take it unless the team wants shared run memory and lessons committed; run history and caches are local-only otherwise, and a fresh clone won't have this repo's own `.gitignore` to fall back on.
-Init is state, not code — skills, agents, and commands are available globally the moment the plugin is enabled, with no per-repo install required.
-Other harnesses: see `docs/install.md` for the Cursor, Codex, OpenCode, Antigravity, and Pi install steps.
+The second command installs **and** enables the plugin. Restart or reload the session to load it. Skills, agents, and the hook are available in every repo from then on — no per-repo install.
 
-## Adopting orchestra in an existing repo
+**For a team:** commit a `.claude/settings.json` that adds this marketplace and enables `orchestra`. Everyone gets it on their next session.
 
-orchestra reads its guarantees *from your repo* — it verifies against your gates and conforms to your source of truth. A few minutes of setup is what separates useful runs from `unverified` ones:
+**Other CLIs** (Cursor, Codex, OpenCode, Antigravity, Pi): see [`docs/install.md`](docs/install.md).
 
-1. **Install and enable** the plugin (above). Nothing is written to your repo yet.
-2. **Give it gates to verify against.** orchestra's whole "nothing lands unverified" story depends on deterministic checks it can run — `test` / `typecheck` / `lint` scripts in `package.json`, a `Makefile`, or CI config. With no runnable gate, every implementation result is capped at `unverified` (honestly, not silently). If your repo has none, add at least a test script before expecting engine-mode value.
-3. **Point it at a source of truth.** A `CLAUDE.md` or `AGENTS.md` is what the agents conform to (F1); a repo without one gets weaker, less-grounded results. If you don't have one, `/orchestra:analyze` can propose the sections worth adding.
-4. **Run `/orchestra:init`.** It probes your gates and seed tools, arm-checks the gates (a known-bad probe, so a gate that can't fail is flagged), caches everything to `.orchestra/config.json`, and offers the `.gitignore` line. Idempotent — safe to re-run.
-5. **Set up the team (optional).** Commit a `.claude/settings.json` that adds this marketplace and enables `orchestra` (see [Vendoring](#vendoring)) so every contributor gets it on session start — no per-developer install.
-6. **First run cheap.** Start with `/orchestra:conduct --no-workflows <a small read-only task>` — inline mode is the simpler, more-tested path and costs far less than a full engine fan-out while you learn the shape of a run. Graduate to engine mode (Dynamic Workflows on) once you trust it.
-7. **Let it accumulate.** Each run writes to `.orchestra/runs/<runId>/` and feeds the next run as context; lessons are drafted but only recorded when you approve them one at a time. `/orchestra:analyze` later reads that history back to suggest harness improvements.
+---
 
-Optional but high-leverage: install `superpowers:brainstorming` / `superpowers:writing-plans` (write-mode runs reuse them for the design phase), and the `knip` / `jscpd` seed tools for quality/cleanup runs.
+## Quick start
 
-### Monorepos and workspaces
+1. **Run `/orchestra:init`** in your repo. It finds your gate commands, checks they can actually fail, and saves what it found to `.orchestra/config.json`. It shows you a plan first and changes nothing you didn't approve.
+2. **Try a cheap read-only run:**
+   ```
+   /orchestra:conduct --no-workflows explain how authentication works in this repo
+   ```
+3. **Make a change** once you trust it:
+   ```
+   /orchestra:conduct implement <change>
+   ```
+   You get a diff in a worktree plus the judge's evidence. Nothing is committed.
 
-In a pnpm/turbo/nx workspace, two things differ from a single-package repo, and `/orchestra:init` probes for both:
+> If typing `/orchestra:conduct` doesn't bring up the skill, describe the task in plain words — "orchestrate this…", "conduct a run to…" — and it triggers.
 
-- **Which gate runs.** Root gates usually fan out across every package (`turbo test`, `nx test`) — correct but slow to baseline on every run. `init` records the root gate and, where relevant, per-package gates, so a run scoped to one package can use that package's cheaper gate instead of the whole-workspace fan-out. Override anytime by editing `gates` in `.orchestra/config.json`.
-- **Worktree hydration for write mode.** Write-mode runs happen in an isolated `git worktree`, and a fresh worktree has no `node_modules` or generated files — so gates can't run there until dependencies are installed. `init` detects this (gitignored `node_modules` + a lockfile, plus any codegen the gates need) and proposes a `worktreeSetup` command (e.g. `pnpm install --frozen-lockfile && pnpm codegen`) stored in `.orchestra/config.json`; the coder runs it in its worktree before gating. If no setup is configured and one is needed, write-mode results honestly cap at `unverified` rather than claiming a `confirmed` the un-hydrated worktree never actually verified.
+**What makes runs useful:** orchestra verifies against *your* repo. Without a runnable test, typecheck, or lint command, every code change is reported `unverified`. A `CLAUDE.md` or `AGENTS.md` gives the agents rules to follow; without one, results are less grounded.
 
-If your two source-of-truth files disagree by design (e.g. a CLAUDE.md that corrects drift in a larger AGENTS.md), `init` also records which one wins in `sourceOfTruth` so agents conform to the primary, not the stale copy.
+**Cost:** a full engine run uses up to six model tiers, three of them at the top tier (planner, judge, synthesist). It costs much more than a single chat turn. Use `--no-workflows` or a narrow task when cost matters.
 
-## Usage
+---
 
-`/orchestra:init` is a real slash command; `/orchestra:conduct` and `/orchestra:analyze` are Skills invoked by their trigger phrasing, not registered slash commands — if typing `/orchestra:conduct` doesn't surface, describe the task in natural language ("orchestrate this…", "conduct a run to…") and the skill triggers instead.
+## What's included
 
-`/orchestra:conduct <task>` orchestrates read-only work: decompose, route each subtask to its model tier, verify, synthesize a report.
-`/orchestra:conduct implement <change>` switches to write mode — every write happens in an isolated git worktree, and orchestra reports a diff plus judge evidence but never commits, pushes, or merges. Write-mode runs open with a design phase — brainstorm → spec → plan (reusing `superpowers:brainstorming` and `superpowers:writing-plans` when installed, a condensed built-in otherwise) — before any code is written; trivial one-file changes skip it.
-Defect-shaped requests ("find bugs", "audit for issues") route automatically to the dedicated bug-hunt engine instead of the general conductor.
-Review-shaped requests ("review this PR", "is this safe to merge") route to the `review-pr` skill: it sorts the change into a lane by the most sensitive file it touches (auto / second-opinion / human), flags PRs that change *how* CI checks (`continue-on-error`, skipped tests, lowered thresholds), enumerates the blast radius, requires each new test to fail on the merge base, and reports only findings that survived refutation — read-only, with a tamper check on its own starting point.
-`goal-loop` is the standalone adversarial-rounds skill (Round 0 grounded, every load-bearing claim run, stop only after a fully dry round) for plans and audits where a confident first pass hides gaps.
-The engine modes need Dynamic Workflows — Claude Code v2.1.154+, enabled in `/config` on plans where it's off by default. Pass `--no-workflows` (`/orchestra:conduct --no-workflows <task>`) to skip the engines and run everything inline via the Agent tool; orchestra takes the same inline fallback automatically when the Workflow tool is unavailable or denied, and states the fallback and its reason in the run report.
-`/orchestra:analyze [focus]` audits this repo's agentic harness and orchestra's fit to it — CLAUDE.md coverage, gate health (including unarmed gates), verification patterns from run history, bug-hunt lenses, `.claude/` components worth adding.
-It is suggest-only: every proposed change is shown as a diff and applied one at a time on approval, and it runs inline (no Dynamic Workflows requirement).
+### Commands and skills
 
-**Cost:** a conduct run fans out across up to six model tiers, three of them at the opus/high tier (planner, judge, synthesist), so a full engine run costs meaningfully more than a single chat turn. Use `--no-workflows` for the cheaper inline path, or scope the task narrowly, when cost matters more than the deterministic engine's structure.
+| Name | Type | What it does |
+|---|---|---|
+| `/orchestra:init` | command | Sets up `.orchestra/` in a repo: finds gates, checks they can fail, records config. Optionally offers installs for other CLIs it detects. Re-running is safe. |
+| `conduct` | skill | The main entry point. Picks a mode for the task and runs it. Add `implement` for write mode, `--no-workflows` for inline mode. |
+| `review-pr` | skill | Read-only review of a PR, branch, or diff. Triggers on "review this PR", "is this safe to merge". |
+| `goal-loop` | skill | Adversarial rounds for plans and audits: keep attacking the last round until a full round finds nothing new. |
+| `analyze` | skill | Audits your repo's agent setup (CLAUDE.md, gates, `.claude/`, run history) and proposes changes, one approval at a time. |
+| `verify-before-done` | skill | The verification rules on their own. Use any time a "done" claim needs checking, inside or outside a run. |
+| `routing-doctrine` | skill | The routing table and the reasoning behind it. |
 
-## How a run flows
+### Agents (model tiers)
+
+| Agent | Persona | Model / effort | Role | Can write |
+|---|---|---|---|---|
+| `orchestra:planner` | Atlas | opus / high | Breaks the task into typed subtasks; checks for gaps between rounds | no |
+| `orchestra:scout` | Recon | haiku / low | Gathers facts: search, list, extract | no |
+| `orchestra:analyst` | Trace | sonnet / medium | Reasons within one area: trace, compare, explain | no |
+| `orchestra:coder` | Forge | sonnet / medium | Implements one change, in an isolated worktree | **yes** |
+| `orchestra:judge` | Crucible | opus / high | Tries to refute a result; demands quoted evidence | no |
+| `orchestra:synthesist` | Ledger | opus / high | Writes the final report | no |
+
+The principle: planning and judging decide quality, so they get the strongest model; search, analysis, and guided implementation run cheaper because the judge — not the worker's tier — carries correctness. Personas are described in [`plugins/orchestra/SOUL.md`](plugins/orchestra/SOUL.md).
+
+---
+
+## How a run works
+
+`conduct` first picks a mode from the shape of the task:
+
+| Task shape | Mode |
+|---|---|
+| Small (≤3 subtasks), or `--no-workflows`, or the Workflow tool is unavailable | **Inline** — the session dispatches agents directly |
+| General multi-part work | **Conductor engine** |
+| "Find bugs", "audit for issues" | **Bug-hunt engine** |
+| "Review this PR", "is this safe to merge" | **`review-pr` skill** |
+| Odd shapes (tournaments, staged escalation, open-ended discovery) | **Compose** — a one-off workflow script that must follow the same rules |
+| "Improve my agent setup" | **`analyze` skill** |
+
+The two engines need Dynamic Workflows (Claude Code v2.1.154+, enabled in `/config`). When the Workflow tool isn't available, `conduct` falls back to inline mode and says so in the report.
+
+### Conductor engine
 
 ```mermaid
 flowchart TD
-    T["task"] --> M{"mode selection"}
-    M -->|"harness-shaped"| AZ["analyze — setup audit"]
-    M -->|"small or --no-workflows"| I["inline — Agent tool dispatch"]
-    M -->|"defect-shaped"| BH["bug-hunt engine"]
-    M -->|"review-shaped"| RV["review-pr — lane + evidence"]
-    M -->|"general multi-part"| C["conductor engine"]
-    M -->|"odd-shaped"| CO["compose — bespoke workflow script"]
-    C --> TR["planner triage — typed subtask graph"]
+    T["task"] --> TR["planner: split into typed subtasks"]
     TR --> R{"routing table"}
-    R -->|"search"| S["scout — haiku / low"]
-    R -->|"analysis"| A["analyst — sonnet / medium"]
-    R -->|"implementation"| W["coder — sonnet / medium — isolated worktree"]
-    S --> J["judge — opus / high — fail-closed verify"]
-    A --> J
-    W --> J
-    J -->|"confirmed / unverified / refuted / blocked"| G{"gap check — planner"}
+    R -->|"search"| S["scout"]
+    R -->|"analysis"| A["analyst"]
+    R -->|"implementation"| W["coder (isolated worktree)"]
+    S --> V{"verify flag set?"}
+    A --> V
+    V -->|"yes"| J["judge"]
+    V -->|"no — waived"| U["unverified (waiver stated)"]
+    W --> JI["judge + engine checks (see Verification)"]
+    J --> G{"planner: gap check"}
+    JI --> G
+    U --> G
     G -->|"new subtasks"| R
-    G -->|"empty — exhaustive"| SY["synthesist — opus / high"]
-    SY --> REP["report — .orchestra/runs/runId/"]
-    REP --> L["lessons — human approve / edit / reject"]
+    G -->|"none — exhaustive"| SY["synthesist: final report"]
+    SY --> REP[".orchestra/runs/runId/"]
+    REP --> L["lesson candidates for you to approve"]
 ```
 
-Bug-hunt runs the same Verify discipline with two adversarial verdicts per finding; inline mode follows the same table without the engine's deterministic loop.
+- **Triage** gets two attempts. If both fail, the run aborts rather than execute a bad plan.
+- **Dependencies:** a subtask only starts after its prerequisites are confirmed (or deliberately waived). A failed or missing prerequisite blocks it. Dependents receive their prerequisites' output, capped at 4,000 characters each, with waived results marked `UNVERIFIED`.
+- **Rounds:** after each round the planner checks for gaps. Defaults: at most 2 rounds; the run stops early if the token budget falls below 50k.
+- **Results** land in one of four buckets: `confirmed`, `unverified`, `refuted`, `blocked`. The report keeps them separate and states what wasn't covered.
 
-### Verification pipeline (write mode)
+### Bug-hunt engine
 
-The single `judge` node above expands into orchestra's most differentiated mechanism — a deterministic gauntlet before any implementation is called done. A write-safety hook denies commits at the tool level; a placeholder scanner refutes stubs before a judge is even spent; and the judge's own verdict is structured as a truth/artifact/wiring triad that the engine refuses to round up.
+- Six lenses run in parallel by default: correctness, security, silent failures, resource leaks, test integrity, duplication.
+- Every new finding gets **two judges**: one tries to refute it, one tries to reproduce it.
+  - Both say it holds → `confirmed`. Both refute → listed in `refutedTrail`. Split, malformed, or a judge died → `suspected`.
+- Stops after two rounds in a row that find nothing new (`exhaustive: true`), or after 4 rounds, or below a 60k token budget. A lens that crashed makes its round inconclusive, and it's reported in `coverage.failedLenses`.
+- Up to 30 findings are verified per round; the rest are reported as `suspected`.
+- Approved `refuted:` lessons are passed to every finder and judge, so a claim already disproven in your repo isn't raised again.
 
-```mermaid
-flowchart TD
-    CO["coder — writes in an isolated worktree"] --> HK{"write-safety hook (PreToolUse)"}
-    HK -->|"git commit / push / merge"| DENY["denied — the human lands every change"]
-    HK -->|"edits only"| RPT["coder report"]
-    RPT --> PS{"placeholder scan — grep changed files"}
-    PS -->|"TODO / not-implemented / skipped-test"| REF1["refuted — no judge spent"]
-    PS -->|"clean"| JG["judge — run gates, quote output"]
-    JG --> TRI{"triad verdict: truth / artifact / wiring"}
-    TRI -->|"any check ≠ pass / gate exit ≠ 0"| REF2["refuted (engine belt)"]
-    REF1 -->|"rework ≤ maxRework (default 2)"| CO
-    REF2 -->|"reason + gate exit codes"| CO
-    TRI -->|"triad missing / verdict malformed"| UNV["unverified — fail-closed"]
-    TRI -->|"judge died"| UNV
-    TRI -->|"all pass + not refuted"| CONF["confirmed"]
-```
+### Inline mode
 
-A refuted change goes back to a coder with the judge's reason and the gate exit codes, starting from the previous attempt's diff in a fresh worktree; after `maxRework` reworks (default 2) it stays refuted. `unverified` never loops. Every non-green path lands as `refuted` or `unverified`, never `confirmed` — a judge can't confirm by omission, and an implementation verdict without the full triad is treated as un-enforced and demoted. Enforcement strength varies by harness (hook on Claude Code, per-agent permissions on OpenCode, a run-scoped guard on Pi, opt-in policy files elsewhere) — see the [Verification](#verification) section.
+The same routing table and verification rules, run by the session itself through the Agent tool. There's no deterministic loop, cached resume, or budget floor — the report says so when a run used inline mode.
 
-## How it routes
-
-| Class | Agent | Model / effort | Isolation |
-|---|---|---|---|
-| (triage / gap check) | orchestra:planner | opus / high | none |
-| search | orchestra:scout | haiku / low | none |
-| analysis | orchestra:analyst | sonnet / medium | none |
-| implementation | orchestra:coder | sonnet / medium | worktree |
-| judgment | orchestra:judge | opus / high | none |
-| synthesis | orchestra:synthesist | opus / high | none |
-
-The big model plans and judges; cheap tiers execute.
-Decomposition (`planner`) and verification (`judge`, `synthesist`) are the highest-leverage judgments in a run and never get delegated downward, while mechanical, high-volume work — search, analysis, implementation guided by an explicit prompt — runs on cheaper tiers because correctness is carried by the judge, not the executor's tier.
-
-orchestra's six tiers are named for legible, accountable run reports — see [`plugins/orchestra/SOUL.md`](plugins/orchestra/SOUL.md).
+---
 
 ## Verification
 
-Verification is fail-closed by contract, with one deliberate exception made honestly: triage may waive verification for non-load-bearing subtasks, and waived results are always reported as `unverified` (never `confirmed`) with the waiver stated.
-Beyond that: a judge is never the producer of what it verifies, deterministic gates (tests, typecheck, lint) are quoted rather than asserted, and a verifier that dies or can't run leaves the result `unverified` — never "probably fine".
-Gates are baselined before work begins — each gate runs once up front so pre-existing failures aren't claimed or hidden by the run — and a run that finds no runnable gates is flagged as such, with implementation results capped at `unverified`.
-Gates are also arm-checked, not just baselined: each one is probed against a known-bad fixture (a deliberately failing test, a deliberate type error, a lint violation) in a disposable copy, and the armed/unarmed result is cached in `.orchestra/config.json` — a gate that stays green on known-bad input is unarmed, and results verified only by an unarmed gate are demoted to `unverified`.
-Implementation verdicts add a deterministic belt-and-braces layer: a placeholder scanner (`scripts/placeholder-scan.mjs`) greps changed files for TODO/not-implemented/skipped-test markers before the judge even opens the diff, and the judge's own verdict is structured as a truth/artifact/wiring triad — engine-enforced, so an unknown check never yields a pass.
-Gate evidence is exit codes, not prose: the judge runs the gates through `scripts/run-gates.mjs` and copies the per-gate `{command, exitCode}` results into its verdict, and the engine confirms only when every configured gate reports exit 0 — any non-zero exit refutes, and a missing gate, a gate that couldn't run (`exitCode: null`), or no gates at all is `unverified`. Honest limit: Workflow engines cannot spawn processes, so the exit codes are still relayed by the judge agent rather than observed by the engine itself; the script makes them mechanical to copy, and the engine refuses to confirm without them.
-This discipline is written up standalone in the `verify-before-done` skill (`plugins/orchestra/skills/verify-before-done/SKILL.md`).
-It works whether or not a run is in progress — invoke it any time a completion claim needs re-deriving rather than trusting.
+### Code changes
 
-The never-commit contract above is backed by a real mechanism on Claude Code, not just prose: a `PreToolUse` hook (`plugins/orchestra/hooks/scripts/write-safety.mjs`) denies `git commit`/`push`/`merge` from orchestra's own agents by default, plus a read-only deny-list for the scout/analyst/planner/judge/synthesist tiers. Opt out per repo with `.orchestra/config.json`'s `{"enforcement":{"blockGitWrites":false}}` — read from the **committed** `HEAD` copy, so an agent editing its working tree can't switch the guard off (`git add -f` it if `.orchestra/` is gitignored); orchestra agents are also denied any write to `.orchestra/*.json`. The hook fails closed: unreadable input or an internal error asks you rather than allowing. Or disable every Claude Code hook (this one included) with `"disableAllHooks": true` in a `settings.json`. Honest limits: the hook's bash-write detection is a heuristic deny-list (segment-split + wrapper-unwrapping, not a real shell parser), and it only fires for orchestra's own agent-scoped tool calls — it does not touch your own top-level session. Enforcement strength varies by harness: hook-enforced on Claude Code, permission-enforced per agent on OpenCode, a run-scoped guard on Pi, and opt-in policy files for Codex/Cursor/Antigravity (see each adapter's README, and `docs/install.md` for the one-line pointer to each).
+```mermaid
+flowchart TD
+    CO["coder: change in an isolated worktree"] --> PS{"placeholder scan of the coder's report"}
+    PS -->|"TODO / not implemented / skipped test"| REF["refuted"]
+    PS -->|"clean"| JG["judge: run gates via run-gates.mjs, run placeholder-scan.mjs, report truth / artifact / wiring"]
+    JG -->|"judge refutes"| REF
+    JG -->|"judge died, verdict malformed, or no triad"| UNV["unverified"]
+    JG -->|"judge passes it"| EC{"engine checks the verdict"}
+    EC -->|"any gate exit ≠ 0"| REF
+    EC -->|"any triad check ≠ pass"| REF
+    EC -->|"gate evidence missing, null, or empty"| UNV
+    EC -->|"all gates exit 0, all checks pass"| CONF["confirmed"]
+    REF -->|"rework ≤ 2 (maxRework)"| CO
+```
+
+Step by step:
+
+1. **Placeholder scan.** Before spending a judge, the engine scans the coder's report for stub markers (`TODO`, `FIXME`, "not implemented", skipped tests, stub throws). Any hit refutes.
+2. **The judge** runs in the coder's worktree. It runs every configured gate through [`scripts/run-gates.mjs`](plugins/orchestra/scripts/run-gates.mjs), which prints each gate's exit code, and runs [`scripts/placeholder-scan.mjs`](plugins/orchestra/scripts/placeholder-scan.mjs) over changed and untracked files. Its verdict has three checks:
+   - **truth** — the claimed behavior holds, shown by quoted output
+   - **artifact** — the claimed files exist with real content
+   - **wiring** — the change is actually connected (imported, called, registered)
+3. **The engine checks the verdict**, not just the judge's word:
+   - the judge refutes → `refuted`
+   - any gate with a non-zero exit → `refuted`, even if the judge passed it
+   - any of the three checks not `pass` → `refuted`
+   - a configured gate missing from the evidence, a gate that couldn't run, or no gate evidence at all → `unverified`
+   - a missing triad, a malformed verdict, or a dead judge → `unverified`
+   - only all-pass with every gate at exit 0 → `confirmed`
+4. **Rework.** A refuted change goes back to a coder with the judge's reason, the gate exit codes, and the previous report. The new attempt starts from the previous diff in a fresh worktree. After 2 reworks (`maxRework`; `0` turns it off), or when the budget runs low, it stays refuted. `unverified` results are never retried.
+
+> **Pre-existing failures:** in engine mode, *any* non-zero gate exit refutes — the engine doesn't compare against a baseline. If a gate already fails before the run, fix it or leave it out of `gates`, or every change will be refuted.
+
+### Other results
+
+- Search and analysis results get one judge, told to prove the result is a false positive and to refute when uncertain.
+- Triage may mark a subtask as not needing verification. Its result is always reported `unverified` with the waiver stated.
+
+### Rules the orchestrating model follows
+
+These are instructions in the `conduct` skill and `init` command, not engine code:
+
+- **Baseline:** run each gate once before work starts and record what already fails, so pre-existing failures aren't claimed or hidden.
+- **Arm check:** in a disposable copy, feed each gate a known-bad input (a failing test, a type error, a lint violation) and expect it to fail. The result is cached as `gatesValidated` in `.orchestra/config.json`. A gate that stays green is reported as unarmed, and results that rely only on it are reported as `unverified`.
+- **No gates:** if no gate can run, the report says so and caps code changes at `unverified`.
+
+### Known limits
+
+- Workflow engines can't run processes, so gate exit codes are relayed by the judge agent rather than observed by the engine. `run-gates.mjs` makes them mechanical to copy, and the engine won't confirm without them.
+- The engines haven't yet run end-to-end in a live session — see the status note at the top.
+
+---
+
+## Write safety
+
+A `PreToolUse` hook ([`hooks/scripts/write-safety.mjs`](plugins/orchestra/hooks/scripts/write-safety.mjs)) checks every Bash, Write, Edit, and NotebookEdit call made by orchestra's own agents. It never touches your own session or other plugins' agents.
+
+| Rule | Applies to | Blocks |
+|---|---|---|
+| No landing changes | all orchestra agents | `git commit`, `push`, `merge`, `pull`, `rebase`, `cherry-pick`, `revert`, `am`, the plumbing behind commits (`commit-tree`, `update-ref`, `fast-import`, `symbolic-ref` writes), and `gh pr merge` |
+| Read-only tiers | scout, analyst, planner, judge, synthesist | Write/Edit/NotebookEdit, file redirects, `rm`/`mv`/`cp`/`tee` and similar, `sed -i`, and git commands that change the repo |
+| Guardrails are off-limits | all orchestra agents | Writing `.orchestra/*.json` or `.orchestra/lessons*.md`, by file tools or Bash (`.orchestra/runs/` stays writable) |
+
+- **Fails closed:** if the hook can't read its input or hits an error, it asks you instead of allowing the call.
+- **Opting out:** set `{"enforcement": {"blockGitWrites": false}}` in `.orchestra/config.json` and **commit it**. Inside a git repo the hook reads only the committed `HEAD` copy, so an agent can't switch it off by editing its working tree. If `.orchestra/` is gitignored, use `git add -f .orchestra/config.json`. Only the first rule is affected.
+- **Limits:** Bash detection is a heuristic deny-list (splits commands and unwraps `sh -c`-style wrappers), not a real shell parser.
+
+`"disableAllHooks": true` in a `settings.json` disables this hook along with every other one.
+
+---
+
+## Repo setup and configuration
+
+`/orchestra:init` inventories the repo, shows one plan as a table (`create` / `exists — skip` / `update — diff shown`), and runs only the rows you approve. It never overwrites a file the plan didn't show. In a non-interactive session it writes the plan to `.orchestra/init-pending.md` and does nothing else.
+
+What it can set up:
+
+- `.orchestra/runs/`, `.orchestra/lessons.md`, `.orchestra/lessons-rejected.md`
+- `.orchestra/config.json` (see below)
+- a `.orchestra/` line in `.gitignore` — recommended unless the team wants to share run history and lessons
+- a short "orchestra" section in `CLAUDE.md` or `AGENTS.md`
+- installs for other CLIs it detects in the repo (Codex, Cursor, Antigravity, Pi, OpenCode)
+
+### `.orchestra/config.json`
+
+| Key | What it holds |
+|---|---|
+| `gates` | Gate commands found in `package.json` scripts, a Makefile, or CI config. In monorepos, both the root gate and per-package gates, so a scoped run can use the cheaper one. |
+| `gatesValidated` | Arm-check result per gate: `"armed"` or `"unarmed"` |
+| `seedTools` | Whether `knip` and `jscpd` are available. Quality and cleanup runs use them for recon; orchestra never installs them. |
+| `worktreeSetup` | Command that prepares a fresh worktree before gates can run, e.g. `pnpm install --frozen-lockfile && pnpm codegen`. Empty for self-contained repos. Without it, gates in a worktree that needs it can't run, and results cap at `unverified`. |
+| `sourceOfTruth` | When both `CLAUDE.md` and `AGENTS.md` exist and one overrides the other, which one wins |
+| `enforcement.blockGitWrites` | `true` by default. See [Write safety](#write-safety). |
+| `review.lanes` | Optional. Overrides which paths `review-pr` puts in each lane. |
+
+### Write mode
+
+`/orchestra:conduct implement <change>`:
+
+- **Design first.** For anything bigger than a one-file change, the run starts with a design step. If `superpowers:brainstorming` is installed, it's used (its spec and plan land where that skill puts them, under your repo's docs/superpowers folder); otherwise orchestra drafts a short brief for your approval and saves `spec.md` and `plan.md` in the run directory.
+- **Then the plan is executed** through coders in isolated worktrees, verified as described above.
+- **You get** each worktree path, a diff summary, and the judge's evidence. Nothing is committed.
+
+Each run writes `report.md` and per-subtask results to `.orchestra/runs/<runId>/`. The five most recent reports are read as context by the next run.
+
+---
 
 ## Lessons
 
-Each run drafts candidate lessons from what it observed, but nothing is learned unilaterally — a human approves, edits, or rejects each candidate one at a time before it's recorded.
-There are exactly five entry types: `routing:` (a subtask was mis-tiered), `refuted:` (a claim was disproven and shouldn't be re-litigated), `repo-quirk:` (a fact about the repo learned the hard way), `pattern:` (a composed topology that worked or failed for a task shape), and `deviation:` (an approved, recorded departure from the repo's source of truth — CLAUDE.md/AGENTS.md — with what/why/scope).
-A `refuted:` entry may carry an optional `— dont-retry-unless: <condition>` clause; it's only eligible for re-proposal once that condition demonstrably holds, and the new proposal must quote the condition plus the evidence.
-Recording a `deviation:` lesson is honestly adjacent to the source of truth, not inside it — `.orchestra/lessons.md` isn't CLAUDE.md/AGENTS.md itself, so the entry should prompt the human to update those files directly when the deviation is permanent.
-Approved entries land in `.orchestra/lessons.md`; rejected ones go to `.orchestra/lessons-rejected.md` so they aren't re-proposed.
-In a non-interactive session, candidates are written to `.orchestra/runs/<runId>/lessons-pending.md` instead — that queue is never read as triage context and never auto-promoted, only surfaced for review at the next interactive session.
-`/orchestra:analyze` closes the loop the other way: it reads run history and lessons as evidence and proposes improvements to the harness that produced them.
+At the end of a run, orchestra drafts lesson candidates. Nothing is recorded without you: each candidate is shown with its evidence, and you approve, edit, or reject it.
+
+There are five types:
+
+| Type | Records |
+|---|---|
+| `routing:` | A subtask was sent to the wrong tier |
+| `refuted:` | A claim was disproven — don't raise it again. May end with `— dont-retry-unless: <condition>`. |
+| `repo-quirk:` | A fact about the repo learned the hard way |
+| `pattern:` | A composed workflow shape that worked or failed |
+| `deviation:` | An approved departure from `CLAUDE.md`/`AGENTS.md`. Since `lessons.md` isn't those files, update them too if the change is permanent. |
+
+- Approved → `.orchestra/lessons.md`. Rejected → `.orchestra/lessons-rejected.md`, so they're never proposed again.
+- In a non-interactive session, candidates go to `.orchestra/runs/<runId>/lessons-pending.md`. They're never read as context and never promoted automatically.
+- Lessons inform planning only. They can't skip a verification or overrule fresh evidence.
+- Past ~200 entries, orchestra proposes a compaction through the same approval flow.
+
+---
 
 ## Other CLIs
 
-| CLI | Ceiling |
-|---|---|
-| Claude Code | Full: deterministic engines (conductor, bug-hunt) + compose mode + human-approved lessons |
-| Cursor | Native plugin (agents, skills, commands via this repo's Cursor marketplace, `plugins/orchestra/adapters/cursor/`) — no deterministic workflow engine |
-| Codex | Native plugin (skills, `plugins/orchestra/adapters/codex/.codex-plugin/`) + agents/profiles/`AGENTS.md` as no-plugin fallback (Codex plugins can't declare subagents) — no deterministic workflow engine |
-| OpenCode | Real per-agent model routing + inline orchestration + doctrine (`plugins/orchestra/adapters/opencode/`) — no engine equivalent |
-| Pi | Native single-file extension (`conduct` command + real model pinning via `pi.setModel`, `plugins/orchestra/adapters/pi/`) — sequential, doctrine-driven; no subagent dispatch |
-| Antigravity | Native plugin (skills + rules, `plugins/orchestra/adapters/antigravity/`) + `AGENTS.md` as no-plugin fallback — agents/ subagent format pending (unpublished by docs) |
+Only Claude Code has a Workflow tool, so only Claude Code gets the engines and compose mode. The other adapters carry the agents and rules at whatever level each CLI supports.
 
-**Fleet order, most to least capable:** Claude Code > OpenCode > Cursor / Codex > Antigravity > Pi. Capability here tracks how much of the engine + parallel-subagent machinery each CLI can host — not how good the CLI itself is. This is the single authoritative ranking; each adapter README references it rather than re-deriving its own.
+| CLI | What you get | Write safety |
+|---|---|---|
+| **Claude Code** | Everything: engines, compose mode, all skills, lessons | Hook, on by default |
+| **OpenCode** | Per-agent model routing, inline orchestration, `/conduct` | Per-agent permissions, on by default |
+| **Cursor** | Native plugin: agents, skills, `/conduct` | Opt-in hook snippet |
+| **Codex** | Native plugin (skills only); agents, profiles, and `AGENTS.md` as a manual add-on | Opt-in execpolicy rules file |
+| **Antigravity** | Native plugin (skill + rules); no per-tier agents yet | Opt-in settings deny-list |
+| **Pi** | Extension with `/conduct` and model pinning; runs sequentially, no subagents | Guard during `/conduct` runs |
 
-Claude Code is the only target with a Workflow-tool equivalent, so it alone gets the deterministic engines and composed scripts.
-Cursor and Codex ship as native plugins installable through each CLI's own marketplace/plugin machinery; Codex's plugin schema only supports skills, so its tier agents, effort profiles, and `AGENTS.md` doctrine remain a manually-installed fallback layer alongside the plugin.
-OpenCode gets genuine per-agent model-tier routing plus inline orchestration.
-Pi gets a native command and real (sequential) model pinning, but no API to dispatch isolated subagents in parallel.
-Antigravity ships a native plugin (`skills/conduct/SKILL.md` in the Codelab-verified skill format, plus a `rules/` doctrine file in an inferred-but-flagged format) staged to `~/.gemini/antigravity-cli/plugins/`, per the official docs at antigravity.google/docs/cli/using; its subagent *definition file* format remains unpublished, so per-tier agents stay a manual, doctrine-driven fallback (see the adapter's README for the full research trail and permissions-posture suggestions).
+Most to least capable: Claude Code > OpenCode > Cursor / Codex > Antigravity > Pi. Install steps and details: [`docs/install.md`](docs/install.md) and each adapter's README under `plugins/orchestra/adapters/`.
+
+---
 
 ## Conformance
 
-**[Orchestrated Coding spec](https://github.com/vnovick/orchestrated-coding) v0.2: L1 (Orchestrated), L2-ready — merge authority withheld by design.**
-Evidence and the self-assessment row live in the spec repo's [IMPLEMENTATIONS.md](https://github.com/vnovick/orchestrated-coding/blob/main/IMPLEMENTATIONS.md).
-Evidence map: isolation = worktree-mandatory writes (`plugins/orchestra/skills/conduct/SKILL.md` §0.6, engines' `isolation: 'worktree'`); gates = judge + deterministic checks (`plugins/orchestra/agents/judge.md`, engine Verify phases), with gates baselined before work, arm-checked against a known-bad fixture and cached as `gatesValidated` in `.orchestra/config.json`, and zero-gate or unarmed-gate runs flagged (the F3 validated-gates posture); handoffs = `.orchestra/runs/` artifacts read back in as `priorRuns` on the next run; dependency fail-safe = the conductor's wave scheduler, which treats an unresolved or dead dependency as unmet rather than assuming it's satisfied.
-One honest caveat on the gates evidence: triage may waive per-subtask verification for non-load-bearing work, and the engine reports those results as `unverified` with an explicit waiver flag — the L1 claim rests on verified results never being minted without a judge or gate, not on every subtask being verified.
-Human merge authority is the never-commit contract: orchestra always stops at a diff.
-The documented L2 path is an opt-in `autoLand` mode with a human-only hold list, left on the roadmap rather than shipped.
+Self-assessed against the [Orchestrated Coding spec](https://github.com/vnovick/orchestrated-coding) v0.2: **L1 (Orchestrated), L2-ready.** Merge authority stays with you by design. The assessment is recorded in the spec repo's [IMPLEMENTATIONS.md](https://github.com/vnovick/orchestrated-coding/blob/main/IMPLEMENTATIONS.md).
+
+| Requirement | Where it lives |
+|---|---|
+| Isolation | Coder writes run with `isolation: 'worktree'` (engines and agent definition); `conduct` skill §0 step 6 |
+| Gates | Judge agent + engine verdict checks; baseline and arm check in the `conduct` skill and `init` |
+| Handoffs | `.orchestra/runs/` reports, read back as `priorRuns`; prerequisite outputs passed to dependents |
+| Dependency fail-safe | The conductor's scheduler blocks a subtask whose prerequisite failed or is missing |
+
+Caveat: triage can waive verification for subtasks that don't matter to the result. Those are always reported `unverified`, so the L1 claim is that nothing is ever reported `confirmed` without a judge or gate — not that every subtask is verified. An opt-in auto-land mode (the L2 path) is on the roadmap, not shipped.
+
+---
 
 ## Development
 
 ```
-pnpm install && pnpm test
+pnpm install
+pnpm test        # vitest
+pnpm typecheck   # tsc over tests/**/*.mjs
 ```
 
-Engines (`plugins/orchestra/workflows/conductor.js`, `bug-hunt.js`) are plain JavaScript written for the Workflow tool runtime — no imports, no fs, no `Date.now()`/`Math.random()`.
-They're exercised through a stubbed harness in `tests/harness.mjs` rather than run against a live model.
-The routing table is duplicated by necessity across `plugins/orchestra/skills/routing-doctrine/SKILL.md`, `conductor.js`, and `bug-hunt.js` (engines must stay self-contained); `tests/skills.test.mjs` guards that all three stay in sync.
-Run `pnpm typecheck` for the JSDoc-based type check over the tests/harness (`jsconfig.json` scopes it to `tests/**/*.mjs`); the engines themselves are deliberately excluded — a top-level `return` is illegal in ordinary ESM — and are instead validated by running them through the vitest harness.
+- **Engines** ([`conductor.js`](plugins/orchestra/workflows/conductor.js), [`bug-hunt.js`](plugins/orchestra/workflows/bug-hunt.js)) are plain JavaScript for the Workflow runtime: no imports, no filesystem, no `Date.now()` or `Math.random()`. They're tested through a stubbed runtime in [`tests/harness.mjs`](tests/harness.mjs), not against a live model, and are excluded from the type check (their top-level `return` isn't valid ESM).
+- **The routing table is copied** in the `routing-doctrine` skill and both engines, because engines must be self-contained. `tests/skills.test.mjs` fails if they drift.
+- **The placeholder patterns are copied** in `conductor.js` and `placeholder-scan.mjs`, between `PLACEHOLDER_PATTERNS_SYNC` markers.
+- **`SOUL.md` is generated** from the agents' frontmatter by `scripts/generate-soul.mjs`; don't edit it by hand.
 
-### Vendoring
+**Forking instead of installing:** copy `plugins/orchestra/` into your repo's `.claude/`. The copy is yours and won't receive updates.
 
-Teams don't need per-developer plugin installs: commit a `.claude/settings.json` that adds this marketplace and enables the `orchestra` plugin, and every contributor gets it on session start.
-If you want a true fork, copy `plugins/orchestra/` into your repo's `.claude/` manually — the copy is yours and no longer receives plugin updates.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the dev loop and [`CHANGELOG.md`](CHANGELOG.md) for release history.
+
+---
 
 ## Troubleshooting
 
-- **Engine won't launch / falls back to inline unexpectedly** — check Dynamic Workflows is enabled (`/config`, Claude Code v2.1.154+), or pass `--no-workflows` explicitly if you want the inline path anyway.
-- **Write-safety hook isn't denying `git commit`/`push`/`merge`** — confirm the `orchestra` plugin is enabled and that hooks aren't disabled (`"disableAllHooks": true` in `settings.json`), and check the committed `.orchestra/config.json` (`git show HEAD:.orchestra/config.json`) doesn't have `{"enforcement":{"blockGitWrites": false}}` — the working-tree copy is ignored inside a git repo.
-- **Run reports "no gates found" / results capped at `unverified`** — add `test`/`typecheck`/`lint` scripts the run can discover, or point at them explicitly in `.orchestra/config.json`.
-- **A gate stays green even against known-bad input ("unarmed")** — the gate is checking the wrong thing (wrong script, misconfigured test path); fix the gate itself, then re-run `/orchestra:init` to re-probe and re-cache `gatesValidated`.
-- **Agents seem expensive** — see Usage → Cost above; scope the task narrower or use `--no-workflows`/inline mode.
-- **A slash command doesn't surface** — `/orchestra:conduct` and `/orchestra:analyze` are Skills, not commands; see Usage above.
-- **Uninstalling / disabling** — Claude Code: `/plugin` → disable or uninstall `orchestra` (or remove the marketplace + plugin entries from a vendored `.claude/settings.json`); restart the session. Your `.orchestra/` state (run history, `lessons.md`) is left untouched — delete the directory if you also want to drop it. Other harnesses: remove the adapter you installed (the plugin/extension entry, or the copied files under `.opencode/`/`.pi/extensions/`/`~/.codex/`) plus any enforcement snippet you added — each adapter README notes its own removal step.
+**The engine won't start, or the run fell back to inline mode.**
+Check that Dynamic Workflows is enabled in `/config` (Claude Code v2.1.154+). Or pass `--no-workflows` to use inline mode on purpose.
 
-## Contributing
+**Every code change comes back `unverified`.**
+orchestra found no gate it could run. Add `test`/`typecheck`/`lint` scripts, or list them under `gates` in `.orchestra/config.json`. In a monorepo, also set `worktreeSetup` so gates can run in a fresh worktree.
 
-See `CONTRIBUTING.md` for the dev loop, the routing-table sync constraint, and the engine runtime constraints. Release history is in `CHANGELOG.md`.
+**Every code change comes back `refuted`.**
+A gate probably fails before the run starts. Engines refute on any non-zero exit, so fix the gate or remove it from `gates`.
+
+**A gate is reported "unarmed".**
+It stayed green on known-bad input, so it's checking the wrong thing (wrong script, wrong test path). Fix the gate, then re-run `/orchestra:init`.
+
+**The hook isn't blocking `git commit`.**
+Check that the plugin is enabled, that hooks aren't disabled (`"disableAllHooks": true`), and that the *committed* config doesn't opt out: `git show HEAD:.orchestra/config.json`. The working-tree copy is ignored inside a git repo.
+
+**`/orchestra:conduct` doesn't show up.**
+It's a skill, not a command. Describe the task in plain words ("conduct a run to…") and it triggers.
+
+**Runs cost too much.**
+Use `--no-workflows`, or give a narrower task.
+
+**Uninstalling.**
+Run `/plugin` and disable or uninstall `orchestra` (or remove it from a shared `.claude/settings.json`), then restart. `.orchestra/` (run history, lessons) is left in place — delete it if you don't want it. For other CLIs, remove the adapter files and any write-safety snippet you added; each adapter README lists its removal step.
+
+---
+
+MIT licensed — see [`LICENSE`](LICENSE).
