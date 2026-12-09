@@ -123,7 +123,7 @@ describe('conductor: dependency fail-safe (D4)', () => {
     const base = stubFor(plan)
     const { calls } = await runWorkflow(ENGINE, {
       args: { task: 't', runId: 'r' },
-      agentStub: (p, o, i) => (o.label === 'analysis:a' ? long : base(p, o, i)),
+      agentStub: (p, o) => (o.label === 'analysis:a' ? long : base(p, o)),
     })
     const b = calls.find((c) => c.opts.label === 'analysis:b')
     expect(b.prompt).toMatch(/### a — status: UNVERIFIED.*NOT as fact/)
